@@ -172,7 +172,7 @@ mgu.run({
             loadServiceState();
 
         /* ---------------- App Navigation & Tabs ---------------- */
-        const TABS = ['XTRABOOST GUARD', 'WYKRES & LOGI', 'WARMUP & TURBO', 'SERVICE TRACKER'];
+        const TABS = ['XTRABOOST GUARD', 'HAMOWNIA & LOGI', 'WARMUP & TURBO', 'SERVICE TRACKER'];
         let activeTab = 0;
         let selectedServiceIdx = 0;
         let serviceConfirmUntil = 0;
@@ -181,7 +181,7 @@ mgu.run({
             if (activeTab === 0) {
                 ui.text('BTN_ACTION', 'Reset Peak (60s)');
             } else if (activeTab === 1) {
-                ui.text('BTN_ACTION', 'Resetuj Wykres');
+                ui.text('BTN_ACTION', 'Resetuj Wykres / Dyno');
             } else if (activeTab === 2) {
                 ui.text('BTN_ACTION', 'Kasuj Cooldown');
             } else if (activeTab === 3) {
@@ -231,6 +231,7 @@ mgu.run({
                 render();
             } else if (activeTab === 1) {
                 resetLogs();
+                resetPeaks();
                 render();
             } else if (activeTab === 2) {
                 cooldownRemaining = 0;
@@ -277,18 +278,25 @@ mgu.run({
         const peakHold = {
             systemHp: 0,
             systemHpTime: 0,
+            systemHpRpm: 0,
             systemTorque: 0,
             systemTorqueTime: 0,
+            systemTorqueRpm: 0,
             iceHp: 0,
             iceHpTime: 0,
+            iceHpRpm: 0,
             iceTorque: 0,
             iceTorqueTime: 0,
+            iceTorqueRpm: 0,
             evHp: 0,
             evHpTime: 0,
+            evHpRpm: 0,
             evTorque: 0,
             evTorqueTime: 0,
+            evTorqueRpm: 0,
             boost: 0,
             boostTime: 0,
+            boostRpm: 0,
             get holdMs() {
                 const s = settings.get('peakHoldSec');
                 return (G.isNum(s) && s > 0 ? s : 60) * 1000;
@@ -299,18 +307,25 @@ mgu.run({
             const now = Date.now();
             peakHold.systemHp = 0;
             peakHold.systemHpTime = now;
+            peakHold.systemHpRpm = 0;
             peakHold.systemTorque = 0;
             peakHold.systemTorqueTime = now;
+            peakHold.systemTorqueRpm = 0;
             peakHold.iceHp = 0;
             peakHold.iceHpTime = now;
+            peakHold.iceHpRpm = 0;
             peakHold.iceTorque = 0;
             peakHold.iceTorqueTime = now;
+            peakHold.iceTorqueRpm = 0;
             peakHold.evHp = 0;
             peakHold.evHpTime = now;
+            peakHold.evHpRpm = 0;
             peakHold.evTorque = 0;
             peakHold.evTorqueTime = now;
+            peakHold.evTorqueRpm = 0;
             peakHold.boost = 0;
             peakHold.boostTime = now;
+            peakHold.boostRpm = 0;
 
             liveDiag.peakBoost = liveDiag.boostActual;
             liveDiag.peakIat = liveDiag.iat;
@@ -318,13 +333,15 @@ mgu.run({
             log.info('Peaks reset');
         }
 
-        function updatePeak(currentVal, peakKey, timeKey, now) {
+        function updatePeak(currentVal, peakKey, timeKey, rpmKey, now, currentRpm) {
             if (now - peakHold[timeKey] > peakHold.holdMs) {
                 peakHold[peakKey] = currentVal;
                 peakHold[timeKey] = now;
+                if (rpmKey) peakHold[rpmKey] = currentRpm || 0;
             } else if (currentVal >= peakHold[peakKey]) {
                 peakHold[peakKey] = currentVal;
                 peakHold[timeKey] = now;
+                if (rpmKey) peakHold[rpmKey] = currentRpm || 0;
             }
         }
 
@@ -347,6 +364,8 @@ mgu.run({
                 cylCorrs: [0.0, 0.0, 0.0, 0.0],
                 maxHp: 0,
                 maxIceHp: 0,
+                maxTorque: 0,
+                maxIceTorque: 0,
                 maxBoost: 0,
                 samples: 0
             });
@@ -359,6 +378,8 @@ mgu.run({
                 rpmBins[i].cylCorrs = [0.0, 0.0, 0.0, 0.0];
                 rpmBins[i].maxHp = 0;
                 rpmBins[i].maxIceHp = 0;
+                rpmBins[i].maxTorque = 0;
+                rpmBins[i].maxIceTorque = 0;
                 rpmBins[i].maxBoost = 0;
                 rpmBins[i].samples = 0;
             }
@@ -507,7 +528,7 @@ mgu.run({
                 liveDiag.baseTiming = 11.5 + 2 * Math.cos(demoPhase * 2);
                 liveDiag.cylCorr[0] = -0.4;
                 liveDiag.cylCorr[1] = -0.8;
-                liveDiag.cylCorr[2] = (Math.sin(demoPhase * 2.5) > 0.6) ? -3.4 : -1.2;
+                liveDiag.cylCorr[2] = (Math.sin(demoPhase * 2.5) > 0.6) ? -3.7 : -1.2;
                 liveDiag.cylCorr[3] = -0.2;
             } else {
                 liveDiag.wot = false;
@@ -534,14 +555,16 @@ mgu.run({
                     db.samples++;
                     const curveRatio = Math.sin(((simRpm - 1500) / (6500 - 1500)) * Math.PI * 0.85);
                     db.maxHp = Math.max(db.maxHp, Math.round(210 + 205 * curveRatio));
+                    const tqRatio = Math.sin(((simRpm - 1500) / (6500 - 1500)) * Math.PI * 0.70);
+                    db.maxTorque = Math.max(db.maxTorque, Math.round(380 + 225 * tqRatio));
                     db.maxBoost = Math.max(db.maxBoost, 1.48);
                     if (simRpm >= 4900 && simRpm <= 5250) {
-                        db.cylCorrs[2] = -3.4;
-                        db.worstCorr = -3.4;
+                        db.cylCorrs[2] = -3.7;
+                        db.worstCorr = -3.7;
                         db.worstCyl = 3;
                     } else if (simRpm > 5250) {
-                        db.cylCorrs[1] = -1.2;
-                        db.worstCorr = -1.2;
+                        db.cylCorrs[1] = -1.5;
+                        db.worstCorr = -1.5;
                         db.worstCyl = 2;
                     } else {
                         db.worstCorr = -0.4;
@@ -733,13 +756,13 @@ mgu.run({
                 const systemTorque = Math.round(iceTorque + evTorque);
 
                 // 60-Second Peak Hold updates
-                updatePeak(systemHp, 'systemHp', 'systemHpTime', now);
-                updatePeak(systemTorque, 'systemTorque', 'systemTorqueTime', now);
-                updatePeak(iceHp, 'iceHp', 'iceHpTime', now);
-                updatePeak(iceTorque, 'iceTorque', 'iceTorqueTime', now);
-                updatePeak(evHp, 'evHp', 'evHpTime', now);
-                updatePeak(evTorque, 'evTorque', 'evTorqueTime', now);
-                updatePeak(liveDiag.boostActual, 'boost', 'boostTime', now);
+                updatePeak(systemHp, 'systemHp', 'systemHpTime', 'systemHpRpm', now, rpm);
+                updatePeak(systemTorque, 'systemTorque', 'systemTorqueTime', 'systemTorqueRpm', now, rpm);
+                updatePeak(iceHp, 'iceHp', 'iceHpTime', 'iceHpRpm', now, rpm);
+                updatePeak(iceTorque, 'iceTorque', 'iceTorqueTime', 'iceTorqueRpm', now, rpm);
+                updatePeak(evHp, 'evHp', 'evHpTime', 'evHpRpm', now, rpm);
+                updatePeak(evTorque, 'evTorque', 'evTorqueTime', 'evTorqueRpm', now, rpm);
+                updatePeak(liveDiag.boostActual, 'boost', 'boostTime', 'boostRpm', now, rpm);
 
                 // Feed RPM Knock & Power Logger during acceleration / positive load
                 if (rpm >= RPM_MIN && rpm <= RPM_MAX && isIceRunning) {
@@ -751,6 +774,8 @@ mgu.run({
                             b.samples++;
                             b.maxHp = Math.max(b.maxHp, systemHp);
                             b.maxIceHp = Math.max(b.maxIceHp, iceHp);
+                            b.maxTorque = Math.max(b.maxTorque, systemTorque);
+                            b.maxIceTorque = Math.max(b.maxIceTorque, iceTorque);
                             b.maxBoost = Math.max(b.maxBoost, liveDiag.boostActual);
 
                             for (let c = 0; c < 4; c++) {
@@ -860,7 +885,9 @@ mgu.run({
             G.panel(cv, t, 16, topY, colW, h, 'MOC SILNIKOW (DUAL POWER SPLIT)');
 
             const icePeakRem = peakRemainingSec('iceHpTime', p.now);
-            cv.text('SILNIK B48 (STAGE 1) | PEAK (60s): ' + peakHold.iceHp + ' KM / ' + peakHold.iceTorque + ' Nm (' + icePeakRem + 's)', 36, topY + 68, 18, t.text, { font: 'bold' });
+            const iceHpRpmTxt = peakHold.iceHpRpm ? (' @ ' + peakHold.iceHpRpm + ' rpm') : '';
+            const iceTqRpmTxt = peakHold.iceTorqueRpm ? (' @ ' + peakHold.iceTorqueRpm + ' rpm') : '';
+            cv.text('SILNIK B48 (STAGE 1) | PEAK: ' + peakHold.iceHp + ' KM' + iceHpRpmTxt + ' / ' + peakHold.iceTorque + ' Nm (' + icePeakRem + 's)', 36, topY + 68, 18, t.text, { font: 'bold' });
             G.bar(cv, t, 36, topY + 76, colW - 40, 60, {
                 label: 'MOC B48',
                 unit: 'KM',
@@ -946,26 +973,27 @@ mgu.run({
                 zones: [{ from: 410, to: 450, color: GO }]
             });
 
-            // 60-Second Peak Hold Banner in Center Panel
+            // 60-Second Peak Hold Banner in Center Panel (HAMOWNIA)
             const sysPeakRem = peakRemainingSec('systemHpTime', p.now);
-            cv.roundRect(midX + 30, topY + 205, midW - 60, 32, 6, withAlpha('#ffffff', 0.08));
-            cv.strokeRoundRect(midX + 30, topY + 205, midW - 60, 32, 6, 1, withAlpha(GO, 0.45));
-            cv.text('SZCZYT (PEAK 60s): ' + peakHold.systemHp + ' KM  |  ' + peakHold.systemTorque + ' Nm', midX + midW / 2 - 25, topY + 227, 18, GO, { align: 'center', font: 'bold' });
-            cv.text(sysPeakRem + 's', midX + midW - 44, topY + 227, 16, t.dim, { align: 'right', font: 'num' });
+            cv.roundRect(midX + 30, topY + 204, midW - 60, 36, 6, withAlpha('#ffffff', 0.08));
+            cv.strokeRoundRect(midX + 30, topY + 204, midW - 60, 36, 6, 1.5, withAlpha(GO, 0.55));
+            const dynoHpTxt = peakHold.systemHp + ' KM' + (peakHold.systemHpRpm ? (' @ ' + peakHold.systemHpRpm + ' rpm') : '');
+            const dynoTqTxt = peakHold.systemTorque + ' Nm' + (peakHold.systemTorqueRpm ? (' @ ' + peakHold.systemTorqueRpm + ' rpm') : '');
+            cv.text('HAMOWNIA (SZCZYT 60s): ' + dynoHpTxt + '  |  ' + dynoTqTxt, midX + midW / 2 - 25, topY + 228, 17, GO, { align: 'center', font: 'bold' });
+            cv.text(sysPeakRem + 's', midX + midW - 44, topY + 228, 16, t.dim, { align: 'right', font: 'num' });
 
             // Prominent Max Available System Power indicator
             const capTxt = (p.derateRatio < 0.98)
                 ? 'MAKS. MOC TERAZ: ' + p.maxSystemHp + ' KM (B48: 311 KM + EME: ' + p.evMaxHp + ' KM)'
                 : 'MAKS. MOC TERAZ: 420 KM (PELNY XTRABOOST ODBLOKOWANY)';
             const capCol = (p.derateRatio < 0.98) ? WARN : GO;
-            cv.text(capTxt, midX + midW / 2, topY + 256, 17, capCol, { align: 'center', font: 'bold' });
-            cv.text(capTxt, midX + midW / 2, topY + 224, 18, capCol, { align: 'center', font: 'bold' });
+            cv.text(capTxt, midX + midW / 2, topY + 254, 17, capCol, { align: 'center', font: 'bold' });
 
-            cv.fillRect(midX + 30, topY + 236, midW - 60, 1, withAlpha('#ffffff', 0.12));
-            cv.text('STATUS GOTOWOSCI DO POMIARU 100-200 KM/H', midX + midW / 2, topY + 258, 19, t.text, { align: 'center', font: 'bold' });
+            cv.fillRect(midX + 30, topY + 266, midW - 60, 1, withAlpha('#ffffff', 0.12));
+            cv.text('STATUS GOTOWOSCI DO POMIARU 100-200 KM/H', midX + midW / 2, topY + 286, 19, t.text, { align: 'center', font: 'bold' });
 
-            const rCardY = topY + 274;
-            const rCardH = 182;
+            const rCardY = topY + 296;
+            const rCardH = 160;
             if (p.ready100_200) {
                 cv.roundRect(midX + 30, rCardY, midW - 60, rCardH, 10, withAlpha(GO, 0.22));
                 cv.strokeRoundRect(midX + 30, rCardY, midW - 60, rCardH, 10, 2, GO);
@@ -1031,7 +1059,7 @@ mgu.run({
             cv.fillRect(rightX + 24, topY + 226, rightW - 40, 1, withAlpha('#ffffff', 0.12));
             cv.text('KAT ZAPLONU: ' + liveDiag.baseTiming.toFixed(1) + '°CA (CYLINDRY 1-4 KOREKTY)', rightX + 24, topY + 254, 19, t.text, { font: 'bold' });
 
-            const thresh = settings.get('knockThreshold') || -3.0;
+            const thresh = settings.get('knockThreshold') || -3.5;
             let knockDetected = false;
 
             const boxW = (rightW - 40 - 24) / 4;
@@ -1068,15 +1096,15 @@ mgu.run({
         }
 
         /* =========================================================================
-         * TAB 2: LOGI & WYKRES (Korekty Zaplonu DME vs RPM, Moc Pull, Detekcja Stukowego)
+         * TAB 2: LOGI & WYKRES (Hamownia Drogowa: Moc, Moment vs RPM, Stukowe DME)
          * ========================================================================= */
         function renderTab2_LogiWykres(cv, t, p) {
             const topY = 46;
             const h = 466;
 
-            // --- PANEL LEWY: GLOWNY WYKRES KOREKT I MOCY VS RPM ---
+            // --- PANEL LEWY: GLOWNY WYKRES HAMOWNI (MOC, MOMENT I KOREKTY VS RPM) ---
             const leftW = 1040;
-            G.panel(cv, t, 16, topY, leftW, h, 'WYKRES PULLA: KOREKTY ZAPLONU (DME) & MOC SYSTEMOWA VS RPM');
+            G.panel(cv, t, 16, topY, leftW, h, 'WYKRES HAMOWNI: MOC SYSTEMOWA (KM), MOMENT (Nm) & KOREKTY VS RPM');
 
             // Find global stats from rpmBins
             let worstRetard = 0.0;
@@ -1086,6 +1114,8 @@ mgu.run({
             let worstRetardBoost = 0;
             let peakPullHp = 0;
             let peakPullHpRpm = 0;
+            let peakPullTorque = 0;
+            let peakPullTorqueRpm = 0;
             let totalSamples = 0;
 
             rpmBins.forEach((b) => {
@@ -1101,20 +1131,32 @@ mgu.run({
                     peakPullHp = b.maxHp;
                     peakPullHpRpm = b.rpm;
                 }
+                if (b.maxTorque > peakPullTorque) {
+                    peakPullTorque = b.maxTorque;
+                    peakPullTorqueRpm = b.rpm;
+                }
             });
+
+            const thresh = settings.get('knockThreshold') || -3.5;
 
             // Legend bar at top of graph
             const legY = topY + 68;
             cv.fillRect(36, legY - 14, 18, 4, GO);
-            cv.text('MOC SYSTEMOWA (KM)', 60, legY - 8, 17, GO, { font: 'bold' });
+            cv.text('MOC (KM)', 60, legY - 8, 16, GO, { font: 'bold' });
 
-            cv.fillRect(270, legY - 14, 16, 12, CRIT);
-            cv.text('KOREKTY ZAPLONU (°CA)', 294, legY - 8, 17, CRIT, { font: 'bold' });
+            cv.fillRect(164, legY - 14, 18, 4, BLUE);
+            cv.text('MOMENT (Nm)', 188, legY - 8, 16, BLUE, { font: 'bold' });
 
-            cv.fillRect(520, legY - 12, 24, 2, withAlpha(CRIT, 0.7));
-            cv.text('PROG STUKOWEGO (-3.0°)', 552, legY - 8, 17, withAlpha(CRIT, 0.9), { font: 'bold' });
+            cv.fillRect(322, legY - 14, 14, 12, CRIT);
+            cv.text('KOREKTY (°)', 342, legY - 8, 16, CRIT, { font: 'bold' });
 
-            cv.text('SZCZYT PULLA: ' + (peakPullHp > 0 ? (peakPullHp + ' KM @ ' + peakPullHpRpm + ' RPM') : 'Brak danych'), leftW - 24, legY - 8, 18, t.text, { align: 'right', font: 'num' });
+            cv.fillRect(470, legY - 12, 20, 2, withAlpha(CRIT, 0.7));
+            cv.text('LIMIT (' + thresh.toFixed(1) + '°)', 496, legY - 8, 16, withAlpha(CRIT, 0.9), { font: 'bold' });
+
+            const dynoSumHeader = (peakPullHp > 0)
+                ? (peakPullHp + ' KM @ ' + peakPullHpRpm + ' | ' + peakPullTorque + ' Nm @ ' + peakPullTorqueRpm)
+                : (peakHold.systemHp > 0 ? (peakHold.systemHp + ' KM | ' + peakHold.systemTorque + ' Nm (60s)') : 'Brak danych');
+            cv.text('SZCZYT: ' + dynoSumHeader, leftW - 24, legY - 8, 17, GO, { align: 'right', font: 'bold' });
 
             // Graph geometry
             const gx = 86;
@@ -1124,6 +1166,7 @@ mgu.run({
 
             const X = (r) => gx + G.clamp((r - RPM_MIN) / (RPM_MAX - RPM_MIN), 0, 1) * gw;
             const Y_HP = (hp) => gy + gh - G.clamp(hp / 450, 0, 1) * gh;
+            const Y_TQ = (tq) => gy + gh - G.clamp(tq / 650, 0, 1) * gh;
             // Timing retard scale: 0.0° at gy + 35, -5.0° at gy + gh - 15
             const Y_CORR = (c) => gy + 35 + G.clamp((-c) / 5.0, 0, 1) * (gh - 50);
 
@@ -1139,11 +1182,11 @@ mgu.run({
             });
             cv.text('OBROTY SILNIKA (RPM)', gx + gw / 2, gy + gh + 44, 16, t.dim, { align: 'center', font: 'bold', spacing: 1.5 });
 
-            // Grid lines - Power (Horizontal, right axis labels)
+            // Grid lines - Power & Torque (Horizontal, right axis labels)
             [100, 200, 300, 400].forEach((hp) => {
                 const hy = Y_HP(hp);
                 cv.fillRect(gx, hy, gw, 1, withAlpha('#ffffff', 0.08));
-                cv.text(hp + ' KM', gx + gw + 8, hy + 6, 16, withAlpha(GO, 0.7), { font: 'num' });
+                cv.text(hp + ' KM', gx + gw + 8, hy + 6, 15, withAlpha(GO, 0.75), { font: 'num' });
             });
 
             // Grid lines - Knock Retard (Horizontal, left axis labels)
@@ -1155,13 +1198,32 @@ mgu.run({
             cv.fillRect(gx, corr15Y, gw, 1, withAlpha(WARN, 0.25));
             cv.text('-1.5°', gx - 8, corr15Y + 6, 16, WARN, { align: 'right', font: 'num' });
 
-            const thresh = settings.get('knockThreshold') || -3.0;
             const corrThreshY = Y_CORR(thresh);
-            // Prominent red dashed/line for knock threshold
-            cv.fillRect(gx, corrThreshY, gw, 2, withAlpha(CRIT, 0.6));
+            // Prominent red line for knock threshold (-3.5°)
+            cv.fillRect(gx, corrThreshY, gw, 2, withAlpha(CRIT, 0.7));
             cv.text(thresh.toFixed(1) + '° STUK', gx - 8, corrThreshY + 6, 16, CRIT, { align: 'right', font: 'bold' });
 
-            // 1. Draw Power Curve Polyline & Fill
+            // 1. Draw Torque Curve Polyline & Fill (BLUE)
+            const tqPts = [];
+            rpmBins.forEach((b) => {
+                if (b.samples > 0 && b.maxTorque > 40) {
+                    tqPts.push([X(b.rpm), Y_TQ(b.maxTorque)]);
+                }
+            });
+            if (tqPts.length > 1) {
+                cv.fillUnder(tqPts, gy + gh, withAlpha(BLUE, 0.08));
+                cv.polyline(tqPts, 3, BLUE);
+
+                if (peakPullTorque > 50) {
+                    const ptX = X(peakPullTorqueRpm);
+                    const ptY = Y_TQ(peakPullTorque);
+                    cv.circle(ptX, ptY, 7, BLUE);
+                    cv.circle(ptX, ptY, 3, '#ffffff');
+                    cv.text(peakPullTorque + ' Nm', ptX, ptY - 12, 16, BLUE, { align: 'center', font: 'bold' });
+                }
+            }
+
+            // 2. Draw Power Curve Polyline & Fill (GREEN / GO)
             const hpPts = [];
             rpmBins.forEach((b) => {
                 if (b.samples > 0 && b.maxHp > 30) {
@@ -1175,13 +1237,13 @@ mgu.run({
                 if (peakPullHp > 50) {
                     const pkX = X(peakPullHpRpm);
                     const pkY = Y_HP(peakPullHp);
-                    cv.circle(pkX, pkY, 6, GO);
+                    cv.circle(pkX, pkY, 7, GO);
                     cv.circle(pkX, pkY, 3, '#ffffff');
-                    cv.text(peakPullHp + ' KM', pkX, pkY - 10, 16, GO, { align: 'center', font: 'bold' });
+                    cv.text(peakPullHp + ' KM', pkX, pkY - 12, 16, GO, { align: 'center', font: 'bold' });
                 }
             }
 
-            // 2. Draw Knock Retard Bars down from 0.0° line
+            // 3. Draw Knock Retard Bars down from 0.0° line
             rpmBins.forEach((b) => {
                 if (b.samples > 0 && b.worstCorr < -0.15) {
                     const bx = X(b.rpm);
@@ -1199,7 +1261,7 @@ mgu.run({
                 }
             });
 
-            // 3. Connect worst corrections with polyline
+            // 4. Connect worst corrections with polyline
             const corrPts = [];
             rpmBins.forEach((b) => {
                 if (b.samples > 0) {
@@ -1210,7 +1272,7 @@ mgu.run({
                 cv.polyline(corrPts, 2, withAlpha(CRIT, 0.8));
             }
 
-            // 4. Live RPM Cursor (if engine running)
+            // 5. Live RPM Cursor (if engine running)
             if (p.rpm >= RPM_MIN && p.rpm <= RPM_MAX) {
                 const lx = X(p.rpm);
                 cv.fillRect(lx, gy, 2, gh, withAlpha(BLUE, 0.8));
@@ -1225,42 +1287,41 @@ mgu.run({
                 cv.text('Wykonaj przyspieszenie z gazem w podloge (WOT), aby narysowac wykres!', gx + gw / 2, gy + gh / 3 + 54, 17, t.text, { align: 'center' });
             }
 
-            // --- PANEL PRAWY: ANALIZA STUKOWEGO I CYLINDRY ---
+            // --- PANEL PRAWY: WYNIKI HAMOWNI & STUKOWE DME ---
             const rightX = 1076;
             const rightW = 508;
-            G.panel(cv, t, rightX, topY, rightW, h, 'ANALIZA STUKOWEGO (DME B48)');
+            G.panel(cv, t, rightX, topY, rightW, h, 'WYNIKI HAMOWNI & DETEKTOR STUKU');
 
             // Verdict Card
             const hasKnock = (worstRetard <= thresh);
             const hasMild = (!hasKnock && worstRetard <= -1.8);
-            const vCardH = 120;
+            const vCardH = 98;
             const vCol = hasKnock ? CRIT : hasMild ? WARN : GO;
 
-            cv.roundRect(rightX + 24, topY + 58, rightW - 48, vCardH, 8, withAlpha(vCol, 0.18));
-            cv.strokeRoundRect(rightX + 24, topY + 58, rightW - 48, vCardH, 8, 2, vCol);
+            cv.roundRect(rightX + 24, topY + 54, rightW - 48, vCardH, 8, withAlpha(vCol, 0.18));
+            cv.strokeRoundRect(rightX + 24, topY + 54, rightW - 48, vCardH, 8, 2, vCol);
 
             if (hasKnock) {
-                cv.text('WYKRYTO SPALANIE STUKOWE!', rightX + rightW / 2, topY + 86, 23, CRIT, { align: 'center', font: 'bold', spacing: 1.5 });
-                cv.text('Max korekta: ' + worstRetard.toFixed(1) + '° @ ' + worstRetardRpm + ' RPM (Cyl ' + worstRetardCyl + ')', rightX + rightW / 2, topY + 114, 19, t.text, { align: 'center', font: 'bold' });
-                cv.text('Moc w tym punkcie: ' + worstRetardHp + ' KM | Boost: ' + worstRetardBoost.toFixed(2) + ' bar', rightX + rightW / 2, topY + 138, 17, t.dim, { align: 'center' });
-                cv.text('Zalecenie: PB98 + dodatek Millers EcoMax!', rightX + rightW / 2, topY + 162, 17, CRIT, { align: 'center', font: 'bold' });
+                cv.text('WYKRYTO SPALANIE STUKOWE! (< ' + thresh.toFixed(1) + '°)', rightX + rightW / 2, topY + 78, 21, CRIT, { align: 'center', font: 'bold', spacing: 1.5 });
+                cv.text('Korekta: ' + worstRetard.toFixed(1) + '° @ ' + worstRetardRpm + ' RPM (Cyl ' + worstRetardCyl + ')', rightX + rightW / 2, topY + 102, 18, t.text, { align: 'center', font: 'bold' });
+                cv.text('Moc: ' + worstRetardHp + ' KM | Boost: ' + worstRetardBoost.toFixed(2) + ' bar', rightX + rightW / 2, topY + 124, 16, t.dim, { align: 'center' });
+                cv.text('Zalecenie: PB98 + dodatek Millers EcoMax!', rightX + rightW / 2, topY + 144, 16, CRIT, { align: 'center', font: 'bold' });
             } else if (hasMild) {
-                cv.text('LEKKIE KOREKTY ZAPLONU (W NORMIE)', rightX + rightW / 2, topY + 86, 21, WARN, { align: 'center', font: 'bold' });
-                cv.text('Najwieksza korekta: ' + worstRetard.toFixed(1) + '° @ ' + worstRetardRpm + ' RPM (Cyl ' + worstRetardCyl + ')', rightX + rightW / 2, topY + 114, 18, t.text, { align: 'center' });
-                cv.text('DME cofa zaplon minimalnie. Paliwo na granicy.', rightX + rightW / 2, topY + 140, 16, t.dim, { align: 'center' });
-                cv.text('Dla bezpieczenstwa zalej sprawdzone paliwo 98/100.', rightX + rightW / 2, topY + 162, 16, WARN, { align: 'center' });
+                cv.text('LEKKIE KOREKTY ZAPLONU (W NORMIE)', rightX + rightW / 2, topY + 80, 20, WARN, { align: 'center', font: 'bold' });
+                cv.text('Najwieksza: ' + worstRetard.toFixed(1) + '° @ ' + worstRetardRpm + ' RPM (Cyl ' + worstRetardCyl + ')', rightX + rightW / 2, topY + 106, 17, t.text, { align: 'center' });
+                cv.text('Korekty ponizej progu ' + thresh.toFixed(1) + '°. Paliwo na granicy.', rightX + rightW / 2, topY + 130, 15, t.dim, { align: 'center' });
+                cv.text('Dla pelnego bezpieczenstwa zalej sprawdzone PB98/PB100.', rightX + rightW / 2, topY + 148, 15, WARN, { align: 'center' });
             } else {
-                cv.text('ZAPLON STABILNY - BRAK STUKOWEGO', rightX + rightW / 2, topY + 88, 21, GO, { align: 'center', font: 'bold', spacing: 1 });
-                cv.text('Korekty zaplonu < 1.5° w calym zakresie RPM', rightX + rightW / 2, topY + 118, 18, t.text, { align: 'center' });
-                cv.text('Paliwo PB98 / EcoMax w pelni chroni silnik B48.', rightX + rightW / 2, topY + 144, 16, GO, { align: 'center' });
-                cv.text('Brak cofania kata wyprzedzenia na Stage 1.', rightX + rightW / 2, topY + 166, 16, t.dim, { align: 'center' });
+                cv.text('ZAPLON STABILNY - BRAK STUKOWEGO', rightX + rightW / 2, topY + 80, 20, GO, { align: 'center', font: 'bold', spacing: 1 });
+                cv.text('Korekty zaplonu w normie (< ' + Math.abs(thresh).toFixed(1) + '°) w calym zakresie RPM', rightX + rightW / 2, topY + 106, 17, t.text, { align: 'center' });
+                cv.text('Paliwo PB98 / EcoMax w pelni chroni silnik B48 (1.5 bar).', rightX + rightW / 2, topY + 130, 15, GO, { align: 'center' });
+                cv.text('Pelna moc 420 KM osiagana bez cofania zaplonu.', rightX + rightW / 2, topY + 148, 15, t.dim, { align: 'center' });
             }
 
             // Per-Cylinder Peak Knock Breakdown
-            cv.text('MAKSYMALNE KOREKTY WG CYLINDROW (PEAK):', rightX + 24, topY + 204, 18, t.dim, { font: 'bold', spacing: 1 });
-
             const cBoxW = (rightW - 48 - 24) / 4;
-            const cBoxY = topY + 218;
+            const cBoxY = topY + 160;
+            const cBoxH = 72;
             for (let c = 0; c < 4; c++) {
                 const bx = rightX + 24 + c * (cBoxW + 8);
                 let cPeak = 0.0;
@@ -1276,30 +1337,51 @@ mgu.run({
                 if (cPeak <= thresh) cCol = CRIT;
                 else if (cPeak <= -1.5) cCol = WARN;
 
-                cv.roundRect(bx, cBoxY, cBoxW, 78, 6, withAlpha(cCol, 0.15));
-                cv.strokeRoundRect(bx, cBoxY, cBoxW, 78, 6, 1.5, cCol);
+                cv.roundRect(bx, cBoxY, cBoxW, cBoxH, 6, withAlpha(cCol, 0.15));
+                cv.strokeRoundRect(bx, cBoxY, cBoxW, cBoxH, 1.5, cCol);
 
-                cv.text('CYL ' + (c + 1), bx + cBoxW / 2, cBoxY + 22, 17, t.dim, { align: 'center', font: 'bold' });
-                cv.text(cPeak.toFixed(1) + '°', bx + cBoxW / 2, cBoxY + 46, 21, cCol, { align: 'center', font: 'num' });
-                cv.text(cPeak < 0 ? (cPeakRpm + ' rpm') : 'OK', bx + cBoxW / 2, cBoxY + 68, 14, t.dim, { align: 'center' });
+                cv.text('CYL ' + (c + 1), bx + cBoxW / 2, cBoxY + 20, 16, t.dim, { align: 'center', font: 'bold' });
+                cv.text(cPeak.toFixed(1) + '°', bx + cBoxW / 2, cBoxY + 44, 20, cCol, { align: 'center', font: 'num' });
+                cv.text(cPeak < 0 ? (cPeakRpm + ' rpm') : 'OK', bx + cBoxW / 2, cBoxY + 64, 13, t.dim, { align: 'center' });
             }
 
-            // Pull Summary Stats
-            const sY = topY + 316;
-            cv.fillRect(rightX + 24, sY, rightW - 48, 1, withAlpha('#ffffff', 0.12));
-            cv.text('PARAMETRY SZCZYTOWE PULLA:', rightX + 24, sY + 26, 18, t.dim, { font: 'bold', spacing: 1 });
+            // HAMOWNIA DROGOWA (VIRTUAL DYNO) SUMMARY CARD
+            const sY = topY + 240;
+            const sH = 188;
+            cv.roundRect(rightX + 24, sY, rightW - 48, sH, 8, withAlpha(GO, 0.12));
+            cv.strokeRoundRect(rightX + 24, sY, rightW - 48, sH, 8, 1.5, withAlpha(GO, 0.5));
 
-            cv.text('• Szczytowa moc systemowa:', rightX + 24, sY + 54, 18, t.text);
-            cv.text(peakHold.systemHp + ' KM', rightX + rightW - 24, sY + 54, 20, GO, { align: 'right', font: 'num' });
+            cv.text('HAMOWNIA DROGOWA (VIRTUAL DYNO)', rightX + 36, sY + 22, 17, GO, { font: 'bold', spacing: 1 });
+            const hasPull = peakPullHp > 0;
+            cv.text(hasPull ? 'PULL ZAPISANY' : 'GOTOWY DO PULLA', rightX + rightW - 36, sY + 22, 15, hasPull ? GO : t.dim, { align: 'right', font: 'bold' });
 
-            cv.text('• Szczytowy moment obrotowy:', rightX + 24, sY + 80, 18, t.text);
-            cv.text(peakHold.systemTorque + ' Nm', rightX + rightW - 24, sY + 80, 20, BLUE, { align: 'right', font: 'num' });
+            cv.fillRect(rightX + 36, sY + 32, rightW - 72, 1, withAlpha('#ffffff', 0.12));
 
-            cv.text('• Maksymalne doladowanie B48:', rightX + 24, sY + 106, 18, t.text);
-            cv.text(liveDiag.peakBoost.toFixed(2) + ' bar', rightX + rightW - 24, sY + 106, 20, t.text, { align: 'right', font: 'num' });
+            // Left Col: Peak Power
+            const c1X = rightX + 36;
+            cv.text('SZCZYTOWA MOC', c1X, sY + 52, 15, t.dim, { font: 'bold' });
+            const dispHp = hasPull ? peakPullHp : peakHold.systemHp;
+            const dispHpRpm = hasPull ? peakPullHpRpm : peakHold.systemHpRpm;
+            cv.text(dispHp + ' KM', c1X, sY + 84, 30, GO, { font: 'num' });
+            cv.text(dispHpRpm > 0 ? ('@ ' + dispHpRpm + ' RPM') : '@ -- RPM', c1X, sY + 104, 15, t.dim, { font: 'bold' });
+            cv.text('B48: ' + peakHold.iceHp + ' KM | EME: ' + peakHold.evHp + ' KM', c1X, sY + 122, 13, t.text);
 
-            // Hint
-            cv.text('Dolny przycisk [Resetuj Wykres] zeruje logi przed kolejnym testem', rightX + rightW / 2, topY + 448, 15, t.dim, { align: 'center' });
+            // Right Col: Peak Torque
+            const c2X = rightX + 36 + (rightW - 72) / 2 + 10;
+            cv.text('SZCZYTOWY MOMENT', c2X, sY + 52, 15, t.dim, { font: 'bold' });
+            const dispTq = (peakPullTorque > 0) ? peakPullTorque : peakHold.systemTorque;
+            const dispTqRpm = (peakPullTorque > 0) ? peakPullTorqueRpm : peakHold.systemTorqueRpm;
+            cv.text(dispTq + ' Nm', c2X, sY + 84, 30, BLUE, { font: 'num' });
+            cv.text(dispTqRpm > 0 ? ('@ ' + dispTqRpm + ' RPM') : '@ -- RPM', c2X, sY + 104, 15, t.dim, { font: 'bold' });
+            cv.text('B48: ' + peakHold.iceTorque + ' Nm | EME: ' + peakHold.evTorque + ' Nm', c2X, sY + 122, 13, t.text);
+
+            // Boost & IAT Row
+            cv.fillRect(rightX + 36, sY + 138, rightW - 72, 1, withAlpha('#ffffff', 0.10));
+            const bstTxt = 'Max Boost: ' + liveDiag.peakBoost.toFixed(2) + ' bar (cel 1.50 bar)  |  Max IAT: ' + liveDiag.peakIat.toFixed(0) + '°C';
+            cv.text(bstTxt, rightX + rightW / 2, sY + 162, 14, t.dim, { align: 'center' });
+
+            // Bottom hint
+            cv.text('Dolny przycisk [Resetuj Wykres / Dyno] zeruje wyniki przed kolejnym pullu', rightX + rightW / 2, topY + 448, 14, t.dim, { align: 'center' });
         }
 
         /* =========================================================================
