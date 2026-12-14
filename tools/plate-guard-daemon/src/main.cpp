@@ -3,6 +3,7 @@
 #include "h264_meta.hpp"
 #include "ipc_server.hpp"
 #include "msdk_decoder.hpp"
+#include "preview_writer.hpp"
 #include "rtp_h264.hpp"
 
 #include <atomic>
@@ -55,6 +56,19 @@ int extractJsonInt(const std::string &line, const std::string &key, int fallback
     return fallback;
 }
 
+bool extractJsonBool(const std::string &line, const std::string &key, bool fallback) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = line.find(needle);
+    if (pos == std::string::npos) return fallback;
+    size_t colon = line.find(':', pos + needle.size());
+    if (colon == std::string::npos) return fallback;
+    const char *p = line.c_str() + colon + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (std::strncmp(p, "true", 4) == 0 || *p == '1') return true;
+    if (std::strncmp(p, "false", 5) == 0 || *p == '0') return false;
+    return fallback;
+}
+
 std::string jsonEscape(const std::string &s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -81,6 +95,14 @@ struct RuntimeStats {
     uint64_t decodeErrors = 0;
     std::string lastError;
     std::string cameraMode = "front_rear";
+    std::string previewPath = "/run/plate-guard/preview.pgm";
+    bool previewEnabled = false;
+    bool snapshotPending = false;
+    uint32_t previewIntervalMs = 900;
+    uint64_t previewSeq = 0;
+    uint32_t previewW = 0;
+    uint32_t previewH = 0;
+    double previewSplitRatio = 1.0;
 };
 
 std::string buildStatusJson(const RuntimeStats &st,
@@ -109,6 +131,11 @@ std::string buildStatusJson(const RuntimeStats &st,
         << ",\"captureRemaining\":" << diag.remaining()
         << ",\"captureDir\":\"" << jsonEscape(diag.dir()) << "\""
         << ",\"capturedCount\":" << diag.history().size()
+        << ",\"previewSeq\":" << st.previewSeq
+        << ",\"previewW\":" << st.previewW
+        << ",\"previewH\":" << st.previewH
+        << ",\"previewPath\":\"" << jsonEscape(st.previewPath) << "\""
+        << ",\"previewSplitRatio\":" << st.previewSplitRatio
         << ",\"perspCounts\":{";
     bool first = true;
     for (const auto &kv : st.perspCounts) {
@@ -126,6 +153,7 @@ int main(int argc, char **argv) {
     std::string streamRole = "media_transport.avb_streaming.1";
     std::string socketPath = "/run/plate-guard/ctl.sock";
     std::string captureDir = "/var/opt/plate-guard/captures";
+    std::string previewPath = "/run/plate-guard/preview.pgm";
     bool selfTest = false;
 
     for (int i = 1; i < argc; i++) {
@@ -133,9 +161,10 @@ int main(int argc, char **argv) {
         if (a == "--stream" && i + 1 < argc) streamRole = argv[++i];
         else if (a == "--socket" && i + 1 < argc) socketPath = argv[++i];
         else if (a == "--capture-dir" && i + 1 < argc) captureDir = argv[++i];
+        else if (a == "--preview-path" && i + 1 < argc) previewPath = argv[++i];
         else if (a == "--self-test") selfTest = true;
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: plate-guard-daemon [--stream ROLE] [--socket PATH] [--capture-dir DIR] [--self-test]\n");
+            std::printf("Usage: plate-guard-daemon [--stream ROLE] [--socket PATH] [--capture-dir DIR] [--preview-path FILE] [--self-test]\n");
             return 0;
         }
     }
@@ -170,6 +199,7 @@ int main(int argc, char **argv) {
 
     pg::AvbSource avb;
     RuntimeStats stats;
+    stats.previewPath = previewPath;
     std::string avbErr;
     auto startAvb = [&]() {
         stats.avbUp = avb.start(streamRole, [&](const uint8_t *data, size_t len) {
@@ -200,6 +230,7 @@ int main(int argc, char **argv) {
 
     auto lastAvbRetry = std::chrono::steady_clock::now();
     auto lastStatusBroadcast = std::chrono::steady_clock::now();
+    auto lastPreviewExport = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     auto fpsWindowStart = std::chrono::steady_clock::now();
     uint64_t fpsFrames = 0;
 
@@ -217,6 +248,12 @@ int main(int argc, char **argv) {
             } else if (op == "mode") {
                 std::string mode = extractJsonString(cmd, "cameraMode");
                 if (!mode.empty()) stats.cameraMode = mode;
+            } else if (op == "preview") {
+                stats.previewEnabled = extractJsonBool(cmd, "enabled", stats.previewEnabled);
+                int iv = extractJsonInt(cmd, "intervalMs", static_cast<int>(stats.previewIntervalMs));
+                if (iv >= 350 && iv <= 5000) stats.previewIntervalMs = static_cast<uint32_t>(iv);
+            } else if (op == "snapshot") {
+                stats.snapshotPending = true;
             }
         });
 
@@ -275,6 +312,27 @@ int main(int argc, char **argv) {
                                 df.yPlane, df.yPitch,
                                 df.uvPlane, df.uvPitch,
                                 stats.fps, stats.lastApp, stats.lastPersp, stats.lastSeiHex);
+                        }
+                        auto pNow = std::chrono::steady_clock::now();
+                        auto pMs = std::chrono::duration_cast<std::chrono::milliseconds>(pNow - lastPreviewExport).count();
+                        if (stats.previewSeq == 0 || stats.snapshotPending ||
+                            (stats.previewEnabled && pMs >= static_cast<long>(stats.previewIntervalMs))) {
+                            uint64_t nextSeq = stats.previewSeq + 1;
+                            uint32_t pw = 0, ph = 0;
+                            double splitRatio = 1.0;
+                            std::string pErr;
+                            if (pg::writeYPreviewPgm(
+                                    stats.previewPath,
+                                    df.width, df.height, df.yPlane, df.yPitch,
+                                    240, 120, nextSeq, stats.fps, stats.lastApp, stats.lastPersp,
+                                    stats.lastSeiHex, stats.cameraMode, &pw, &ph, &splitRatio, &pErr)) {
+                                stats.previewSeq = nextSeq;
+                                stats.previewW = pw;
+                                stats.previewH = ph;
+                                stats.previewSplitRatio = splitRatio;
+                                stats.snapshotPending = false;
+                                lastPreviewExport = pNow;
+                            }
                         }
                     }, &err);
                     if (!ok && !err.empty()) {

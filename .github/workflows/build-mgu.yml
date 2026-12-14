@@ -10,6 +10,7 @@ on:
       - 'apps/plate_guard/**'
       - 'kit/tools/test_plate_guard.js'
       - 'kit/tools/test_cam_control.js'
+      - 'kit/tools/test_preview_pgm.js'
       - 'kit/tools/import_plates.py'
       - 'kit/tools/test_import_plates.py'
       - '.github/workflows/build-mgu.yml'
@@ -53,6 +54,7 @@ jobs:
         run: |
           node kit/tools/test_plate_guard.js
           node kit/tools/test_cam_control.js
+          node kit/tools/test_preview_pgm.js
           python3 -m unittest kit/tools/test_import_plates.py -v
           python3 kit/tools/build.py plate_guard --preview-only
 

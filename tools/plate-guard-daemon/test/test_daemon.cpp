@@ -1,6 +1,7 @@
 #include "../src/diag_capture.hpp"
 #include "../src/h264_meta.hpp"
 #include "../src/png_writer.hpp"
+#include "../src/preview_writer.hpp"
 #include "../src/rtp_h264.hpp"
 
 #include <algorithm>
@@ -95,12 +96,39 @@ void testDiagCaptureAndPng() {
     std::printf("  testDiagCaptureAndPng: OK (%s)\n", fpath.c_str());
 }
 
+void testPreviewPgm() {
+    const uint32_t w = 1280, h = 480;
+    std::vector<uint8_t> y(static_cast<size_t>(w) * h, 40);
+    // Right half brighter (simulating split front/rear halves)
+    for (uint32_t row = 0; row < h; row++) {
+        std::fill(y.begin() + row * w + (w / 2), y.begin() + (row + 1) * w, 210);
+    }
+    uint32_t pw = 0, ph = 0;
+    double splitRatio = 0.0;
+    std::string err;
+    const std::string outPath = "/tmp/pg-unit-preview.pgm";
+    assert(pg::writeYPreviewPgm(outPath, w, h, y.data(), w, 240, 120, 7, 29.8, 51, 5, "aabbcc", "front_rear",
+                                &pw, &ph, &splitRatio, &err));
+    assert(pw == 240 && ph == 90);
+    assert(splitRatio > 5.0);
+
+    FILE *f = std::fopen(outPath.c_str(), "rb");
+    assert(f != nullptr);
+    char buf[256] = {};
+    size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    assert(n > 30);
+    assert(buf[0] == 'P' && buf[1] == '5');
+    std::printf("  testPreviewPgm: OK (%ux%u split=%.2f)\n", pw, ph, splitRatio);
+}
+
 } // namespace
 
 int main() {
     testSps1280x480();
     testRtpAndSei();
     testDiagCaptureAndPng();
+    testPreviewPgm();
     std::printf("All plate-guard-daemon C++ unit tests passed.\n");
     return 0;
 }

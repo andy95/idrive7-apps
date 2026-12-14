@@ -3,10 +3,11 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -pthread -Isrc
 LDFLAGS ?= -pthread -ldl -lz
 
 SRCS = src/main.cpp src/rtp_h264.cpp src/h264_meta.cpp src/avb_source.cpp \
-       src/msdk_decoder.cpp src/png_writer.cpp src/diag_capture.cpp src/ipc_server.cpp
+       src/msdk_decoder.cpp src/png_writer.cpp src/diag_capture.cpp \
+       src/preview_writer.cpp src/ipc_server.cpp
 
 TEST_SRCS = test/test_daemon.cpp src/rtp_h264.cpp src/h264_meta.cpp \
-            src/png_writer.cpp src/diag_capture.cpp
+            src/png_writer.cpp src/diag_capture.cpp src/preview_writer.cpp
 
 all: build/plate-guard-daemon
 

@@ -7,7 +7,7 @@ Natywna aplikacja dla BMW iDrive 7 (MGU) do lokalnego (100% offline) rozpoznawan
 - **Etap 1 (obecny)**:
   - Natywny daemon C++17 (`tools/plate-guard-daemon/`, kompilowany przez GitHub Actions na `ubuntu:18.04` / `glibc 2.27`) odbierajacy strumien kamer po AVB (`libias-media_transport-avb_ufipc_bridge.so.1`) z dekodowaniem sprzetowym Intel Media SDK (`libmfxhw64.so` + `libva-drm.so.1`).
   - Sterowanie ECU kamer przez `ICAM2Proxy` + automatyczny fallback `XView3D` (`cam_control.js`) z pelnym ustepowaniem fabrycznym widokom PDC / kamery cofania / 360.
-  - Tryb diagnostyczny w UI: zrzut 6 klatek PNG do `/var/opt/plate-guard/captures/` + `capture_meta.json` oraz podglad na zywo rozdzielczosci, FPS i tagow SEI/perspektyw dla `front_rear` (perspektywa 5), `front_only` (1) i `rear_only` (2).
+  - Tryb diagnostyczny w UI: zakładka `PODGLAD` z podgladem na zywo zdekodowanej klatki Y (grayscale), metrykami (rozdzielczosc, FPS, SEI hex, analiza `front_rear`) i przyciskami pauzy/zamrozenia oraz zrzut 6 klatek PNG do `/var/opt/plate-guard/captures/` + `capture_meta.json`.
 - **Etap 2**: lekki potok ALPR/OCR w C++ pod europejskie/polskie tablice.
 - **Etap 3**: alerty dzwiekowe MGU (`OapGenericOverlay`) i pelna integracja w tle.
 - **Etap 4**: opcjonalne pobieranie wlasnego pliku `plates.tsv` po Wi-Fi oraz nakladka overlay nad CarPlay.

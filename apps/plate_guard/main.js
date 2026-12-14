@@ -14,6 +14,7 @@ const path = require('path');
 const mgu = require('./kit/mgu');
 const G = require('./kit/gauges');
 const { withAlpha } = require('./kit/canvas');
+const { makeLayer, dropLayer } = require('./kit/record');
 const Car = require('./kit/car');
 const pack = require('./kit/pack');
 const {
@@ -23,6 +24,7 @@ const {
     isValidPolishPlateFormat
 } = require('./plate_matcher');
 const { CameraController } = require('./cam_control');
+const { parsePgmBuffer, drawPgmRle, buildDemoPreview } = require('./preview_pgm');
 
 const W = 1600, H = 520;
 const GO = '#2fd27a';
@@ -100,6 +102,11 @@ function createService(bg) {
         capturing: false,
         capturedCount: 0,
         captureDir: '/var/opt/plate-guard/captures',
+        previewPath: '/run/plate-guard/preview.pgm',
+        previewSeq: 0,
+        previewW: 0,
+        previewH: 0,
+        previewSplitRatio: 1.0,
         lastError: '',
         icamStatus: { state: 'IDLE', ecu: '-', via: 'ICAM2Proxy', perspective: 5 },
         lastScannedPlate: '--',
@@ -226,6 +233,7 @@ function createService(bg) {
 
     let daemonSock = null;
     let daemonTimer = null;
+    let lastPreviewSent = null;
     function sendToDaemon(obj) {
         if (!daemonSock || daemonSock.destroyed || !state.daemonConnected) return false;
         try {
@@ -250,6 +258,9 @@ function createService(bg) {
                 state.daemonConnected = true;
                 state.daemonStatus = 'Polaczono z daemonem AVB/MSDK';
                 sendToDaemon({ op: 'mode', cameraMode: settings.get('cameraMode') || 'front_rear' });
+                if (lastPreviewSent) {
+                    sendToDaemon({ op: 'preview', enabled: !!lastPreviewSent.enabled, intervalMs: lastPreviewSent.intervalMs || 900 });
+                }
             });
             sock.on('data', (chunk) => {
                 buf += chunk;
@@ -279,6 +290,11 @@ function createService(bg) {
                             state.capturing = !!msg.capturing;
                             state.capturedCount = Number(msg.capturedCount) || 0;
                             if (msg.captureDir) state.captureDir = msg.captureDir;
+                            if (msg.previewPath) state.previewPath = msg.previewPath;
+                            if (msg.previewSeq != null) state.previewSeq = Number(msg.previewSeq) || 0;
+                            if (msg.previewW != null) state.previewW = Number(msg.previewW) || 0;
+                            if (msg.previewH != null) state.previewH = Number(msg.previewH) || 0;
+                            if (msg.previewSplitRatio != null) state.previewSplitRatio = Number(msg.previewSplitRatio) || 1.0;
                             state.lastError = msg.lastError || '';
                         } else if (msg.type === 'ocr' && msg.plate) {
                             processOcrReading(msg.plate, msg.camera || 'front', msg.speedKmh);
@@ -341,6 +357,17 @@ function createService(bg) {
                 tag: settings.get('cameraMode') || 'front_rear'
             });
         },
+        setPreviewEnabled(enabled, intervalMs) {
+            const iv = intervalMs || 900;
+            if (lastPreviewSent && lastPreviewSent.enabled === !!enabled && lastPreviewSent.intervalMs === iv) {
+                return true;
+            }
+            lastPreviewSent = { enabled: !!enabled, intervalMs: iv };
+            return sendToDaemon({ op: 'preview', enabled: !!enabled, intervalMs: iv });
+        },
+        requestSnapshot() {
+            return sendToDaemon({ op: 'snapshot' });
+        },
         triggerDemoAlert(speedKmh) {
             const samples = ['WA4821K', 'PO8042X', 'WPR5190A', 'WX1001T'];
             let chosen = samples[state.demoIndex % samples.length];
@@ -375,14 +402,143 @@ mgu.run({
         try {
             const svc = ctx.background || await background(ctx);
             const car = new Car(ctx, ['speed']);
-            const TABS = ['MONITOR', 'HISTORIA', 'BAZA I OPCJE'];
+            const TABS = ['MONITOR', 'PODGLAD', 'HISTORIA', 'BAZA I OPCJE'];
             let activeTab = 0;
             let lastDemoTick = 0;
+
+            // Preview state for PODGLAD tab
+            let previewPaused = false;
+            let snapshotWaitSeq = -1;
+            let previewData = null;
+            let previewLayer = null;
+            let previewLayerKey = '';
+            let demoPreviewStep = 0;
+            let lastDemoPreviewAt = 0;
+            let lastDaemonPreviewAttemptAt = 0;
+
+            function dropCurrentPreviewLayer() {
+                if (!previewLayer) return;
+                try { dropLayer(previewLayer); } catch (ignore) { /* ok */ }
+                try {
+                    if (ctx.display && ctx.display.gpu) {
+                        ctx.display.gpu.dropLayer(previewLayer.layerId);
+                    }
+                } catch (ignore) { /* ok */ }
+                previewLayer = null;
+                previewLayerKey = '';
+            }
+
+            function ensurePreviewLayer(pgm, isDemo, seqValue) {
+                if (!pgm || pgm.width <= 0 || pgm.height <= 0) return;
+                const boxMaxW = 920;
+                const boxMaxH = 332;
+                const scale = Math.min(boxMaxW / pgm.width, boxMaxH / pgm.height);
+                const dstW = Math.max(16, Math.round(pgm.width * scale));
+                const dstH = Math.max(16, Math.round(pgm.height * scale));
+                const seq = seqValue != null ? seqValue : (pgm.meta && pgm.meta.seq ? pgm.meta.seq : 0);
+                const key = (isDemo ? 'demo:' : 'live:') + seq + ':' + dstW + 'x' + dstH;
+                if (key === previewLayerKey && previewLayer) return;
+
+                dropCurrentPreviewLayer();
+                let rects = 0;
+                previewLayer = makeLayer(dstW, dstH, (lc) => {
+                    rects = drawPgmRle(lc, pgm, dstW, dstH);
+                }, 1);
+                previewLayerKey = key;
+                previewData = {
+                    seq,
+                    at: Date.now(),
+                    pgm,
+                    dstW,
+                    dstH,
+                    rects,
+                    isDemo: !!isDemo
+                };
+            }
+
+            function refreshPreviewIfNeeded(isDemo) {
+                if (activeTab !== 1) {
+                    if (svc.state.daemonConnected) svc.setPreviewEnabled(false, 900);
+                    return;
+                }
+                const st = svc.state;
+                const now = Date.now();
+                if (st.daemonConnected) {
+                    svc.setPreviewEnabled(!previewPaused, 900);
+                    const wantSnapshot = snapshotWaitSeq >= 0 && st.previewSeq > snapshotWaitSeq;
+                    const wantLive = !previewPaused && (now - lastDaemonPreviewAttemptAt > 650) &&
+                        (!previewData || previewData.isDemo || st.previewSeq !== previewData.seq);
+                    if (wantSnapshot || wantLive || (!previewData && now - lastDaemonPreviewAttemptAt > 1000)) {
+                        lastDaemonPreviewAttemptAt = now;
+                        try {
+                            if (st.previewPath && fs.existsSync(st.previewPath)) {
+                                const buf = fs.readFileSync(st.previewPath);
+                                const parsed = parsePgmBuffer(buf);
+                                if (parsed) {
+                                    const seq = (parsed.meta && parsed.meta.seq) || st.previewSeq || 1;
+                                    if (snapshotWaitSeq >= 0 && seq > snapshotWaitSeq) {
+                                        snapshotWaitSeq = -1;
+                                    }
+                                    ensurePreviewLayer(parsed, false, seq);
+                                }
+                            }
+                        } catch (ignore) { /* transient rename race is harmless */ }
+                    }
+                    return;
+                }
+
+                if (isDemo) {
+                    const wantDemo = !previewData || (!previewPaused && now - lastDemoPreviewAt > 1400);
+                    if (wantDemo) {
+                        lastDemoPreviewAt = now;
+                        demoPreviewStep++;
+                        const camMode = settings.get('cameraMode') || 'front_rear';
+                        const demoPgm = buildDemoPreview(camMode, demoPreviewStep);
+                        ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                    }
+                }
+            }
+
+            function togglePreviewPause() {
+                previewPaused = !previewPaused;
+                if (svc.state.daemonConnected) {
+                    svc.setPreviewEnabled(activeTab === 1 && !previewPaused, 900);
+                }
+                updateBarButtons();
+            }
+
+            function triggerPreviewSnapshot() {
+                if (svc.state.daemonConnected) {
+                    const curSeq = previewData && !previewData.isDemo ? previewData.seq : 0;
+                    snapshotWaitSeq = Math.max(svc.state.previewSeq || 0, curSeq);
+                    svc.requestSnapshot();
+                } else {
+                    demoPreviewStep++;
+                    lastDemoPreviewAt = Date.now();
+                    const camMode = settings.get('cameraMode') || 'front_rear';
+                    const demoPgm = buildDemoPreview(camMode, demoPreviewStep);
+                    ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                }
+            }
+
+            function cycleCameraMode() {
+                const order = ['front_rear', 'front_only', 'rear_only'];
+                const cur = settings.get('cameraMode') || 'front_rear';
+                const next = order[(order.indexOf(cur) + 1) % order.length];
+                settings.set('cameraMode', next);
+                if (!svc.state.daemonConnected && previewPaused) {
+                    demoPreviewStep++;
+                    const demoPgm = buildDemoPreview(next, demoPreviewStep);
+                    ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                }
+            }
 
             function updateBarButtons() {
                 if (activeTab === 0) {
                     ui.text('BTN_ACTION', svc.state.daemonConnected ? 'Zrzut diag. (6 kl.)' : 'Test alertu');
                 } else if (activeTab === 1) {
+                    ui.text('BTN_ACTION', previewPaused ? 'Wznow na zywo' : 'Zamroz klatke');
+                } else if (activeTab === 2) {
                     ui.text('BTN_ACTION', 'Wyczysc liste');
                 } else {
                     ui.text('BTN_ACTION', 'Przeladuj baze');
@@ -407,6 +563,8 @@ mgu.run({
                     if (svc.state.daemonConnected) svc.requestCapture(6);
                     else svc.triggerDemoAlert(speed);
                 } else if (activeTab === 1) {
+                    togglePreviewPause();
+                } else if (activeTab === 2) {
                     svc.state.history = [];
                     svc.state.activeAlert = null;
                     try {
@@ -419,10 +577,14 @@ mgu.run({
             });
 
             ctx.onTap((x, y) => {
-                // On Tab 1, tapping the diagnostic capture status card triggers 6-frame PNG capture
+                // On Tab 0 (MONITOR), tapping the diagnostic capture status card triggers 6-frame PNG capture
                 if (activeTab === 0 && x >= 36 && x <= 800 && y >= 318 && y <= 490) {
                     if (svc.state.daemonConnected) svc.requestCapture(6);
                     else svc.triggerDemoAlert(car.data().speed || 48);
+                    render();
+                } else if (activeTab === 1 && x >= 34 && x <= 962 && y >= 112 && y <= 454) {
+                    // On Tab 1 (PODGLAD), tapping the preview frame grabs one fresh frame
+                    triggerPreviewSnapshot();
                     render();
                 }
             });
@@ -512,6 +674,160 @@ mgu.run({
                 cv.text('• Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
 
+            function renderTab_Preview(cv, t, isDemo, speed) {
+                const topY = 48;
+                const leftW = 964;
+                const h = 456;
+                const st = svc.state;
+                const camMode = settings.get('cameraMode') || 'front_rear';
+                const pMeta = previewData && previewData.pgm && previewData.pgm.meta ? previewData.pgm.meta : null;
+
+                G.panel(cv, t, 16, topY, leftW, h, 'PODGLAD KLATKI Y (GRAYSCALE)');
+
+                // Status badge & frame info strip above image
+                let badgeTxt = 'OCZEKUJE';
+                let badgeCol = WARN;
+                if (previewPaused) {
+                    badgeTxt = 'PAUZA - KLATKA ZAMROZONA';
+                    badgeCol = CRIT;
+                } else if (st.daemonConnected && previewData && !previewData.isDemo) {
+                    badgeTxt = 'NA ZYWO (~1 s)';
+                    badgeCol = GO;
+                } else if (!st.daemonConnected && isDemo) {
+                    badgeTxt = 'DEMO SYMULACJA';
+                    badgeCol = M_CYAN;
+                }
+                cv.roundRect(36, topY + 46, 250, 24, 6, withAlpha(badgeCol, 0.22));
+                cv.strokeRoundRect(36, topY + 46, 250, 24, 6, 1, badgeCol);
+                cv.text(badgeTxt, 161, topY + 63, 14, badgeCol, { align: 'center', font: 'bold' });
+
+                const frameSeq = previewData ? previewData.seq : 0;
+                const srcW = (pMeta && pMeta.srcW) || st.streamWidth || st.spsWidth || 0;
+                const srcH = (pMeta && pMeta.srcH) || st.streamHeight || st.spsHeight || 0;
+                const prevW = previewData ? previewData.pgm.width : st.previewW;
+                const prevH = previewData ? previewData.pgm.height : st.previewH;
+                const headMeta = previewData
+                    ? ('Klatka #' + frameSeq + ' | ' + (srcW || '?') + 'x' + (srcH || '?') + ' -> ' + prevW + 'x' + prevH + ' | ' + fmtTime(previewData.at))
+                    : 'Brak zdekodowanej klatki (otworz w trakcie jazdy lub w trybie DEMO)';
+                cv.text(headMeta, 298, topY + 63, 15, t.text);
+
+                // Frame viewport (exact 8:3 slot 920x332 centered)
+                const frameX = 38;
+                const frameY = topY + 76;
+                const frameW = 920;
+                const frameH = 332;
+                cv.roundRect(frameX, frameY, frameW, frameH, 6, '#05080c');
+                cv.strokeRoundRect(frameX, frameY, frameW, frameH, 6, 1.5, previewPaused ? WARN : withAlpha(M_CYAN, 0.55));
+
+                if (previewLayer && previewData) {
+                    const drawX = frameX + Math.round((frameW - previewData.dstW) / 2);
+                    const drawY = frameY + Math.round((frameH - previewData.dstH) / 2);
+                    cv.blit(previewLayer, drawX, drawY);
+                    cv.strokeRoundRect(drawX, drawY, previewData.dstW, previewData.dstH, 2, 1, withAlpha('#ffffff', 0.25));
+                    // 50% centerline ticks outside top/bottom edges to spot side-by-side split halves immediately
+                    const midX = drawX + Math.round(previewData.dstW / 2);
+                    cv.fillRect(midX - 1, Math.max(frameY, drawY - 6), 2, 6, WARN);
+                    cv.fillRect(midX - 1, drawY + previewData.dstH, 2, 6, WARN);
+                } else {
+                    const msg = st.daemonConnected
+                        ? (st.avbUp ? 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...' : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS')
+                        : 'DAEMON plate-guard-daemon NIEPOLACZONY';
+                    cv.text(msg, frameX + frameW / 2, frameY + frameH / 2 + 6, 19, WARN, { align: 'center', font: 'bold' });
+                }
+
+                // Bottom action buttons (work via touch & iDrive controller on MGU GPU path; BTN_ACTION works everywhere)
+                const btnY = topY + 415;
+                const btnH = 34;
+                const modeShort = camMode === 'front_only' ? 'Tryb: Przod' : (camMode === 'rear_only' ? 'Tryb: Tyl' : 'Tryb: P+T (p5)');
+                G.button(cv, t, 38, btnY, 185, btnH, 'Zlap klatke', () => { triggerPreviewSnapshot(); render(); }, {
+                    key: 'pg_snap', primary: !previewPaused
+                });
+                G.button(cv, t, 235, btnY, 215, btnH, previewPaused ? 'Wznow na zywo' : 'Pauza (zdjecie)', () => { togglePreviewPause(); render(); }, {
+                    key: 'pg_pause', primary: previewPaused, color: previewPaused ? WARN : M_CYAN
+                });
+                G.button(cv, t, 462, btnY, 235, btnH, modeShort, () => { cycleCameraMode(); render(); }, {
+                    key: 'pg_mode', color: M_CYAN
+                });
+                G.button(cv, t, 709, btnY, 249, btnH, st.capturing ? 'Zapis PNG...' : 'Zrzut 6 PNG', () => {
+                    if (st.daemonConnected) svc.requestCapture(6);
+                    render();
+                }, { key: 'pg_png6', busy: st.capturing });
+                if (!cv.own) {
+                    cv.text('Dolny przycisk: ' + (previewPaused ? 'Wznow na zywo' : 'Zamroz klatke') + ' | Dotyk obrazu: zlap klatke', 498, btnY + 23, 15, t.dim, { align: 'center' });
+                }
+
+                // Right panel: Live telemetry for phone photo inspection
+                const rx = 994;
+                const rw = 590;
+                G.panel(cv, t, rx, topY, rw, h, 'METRYKI NA ZYWO I UKLAD');
+
+                const liveFps = (st.streamFps > 0 ? st.streamFps : (pMeta && pMeta.fps ? pMeta.fps : (isDemo ? 29.8 : 0)));
+                const resStr = srcW > 0 ? (srcW + 'x' + srcH) : '--';
+
+                // Card 1: Resolution & FPS
+                cv.roundRect(rx + 20, topY + 52, rw - 40, 84, 8, withAlpha('#ffffff', 0.04));
+                cv.strokeRoundRect(rx + 20, topY + 52, rw - 40, 84, 8, 1.5, withAlpha(GO, 0.55));
+                cv.text('ROZDZIELCZOSC KLATKI I FPS', rx + 36, topY + 78, 15, t.dim, { font: 'bold' });
+                cv.text(resStr + ' @ ' + liveFps.toFixed(1) + ' fps', rx + 36, topY + 118, 30, GO, { font: 'num' });
+
+                // Card 2: AVB + MSDK + ECU
+                const avbCol = st.daemonConnected ? (st.avbUp ? GO : WARN) : (isDemo ? M_CYAN : CRIT);
+                const avbState = st.daemonConnected ? (st.avbUp ? 'OK' : 'BRAK') : (isDemo ? 'DEMO' : 'OFF');
+                const msdkCol = st.daemonConnected ? (st.msdkUp ? GO : WARN) : (isDemo ? M_CYAN : CRIT);
+                const msdkState = st.daemonConnected ? (st.msdkUp ? 'OK' : 'BRAK') : (isDemo ? 'DEMO' : 'OFF');
+                cv.roundRect(rx + 20, topY + 146, rw - 40, 92, 8, withAlpha('#ffffff', 0.04));
+                cv.text('AVB:', rx + 36, topY + 174, 16, t.dim, { font: 'bold' });
+                cv.text(avbState + ' (pkt ' + st.packets + ', luki ' + st.gaps + ')', rx + 90, topY + 174, 16, avbCol, { font: 'bold' });
+                cv.text('MSDK:', rx + 36, topY + 202, 16, t.dim, { font: 'bold' });
+                cv.text(msdkState + ' (dekod. ' + st.decodedFrames + ' kl. | ' + Math.round(speed) + ' km/h)', rx + 102, topY + 202, 16, msdkCol, { font: 'bold' });
+                cv.text('ECU: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', p' + st.icamStatus.perspective + ', ' + st.icamStatus.via + ')', rx + 36, topY + 228, 15, t.dim);
+
+                // Card 3: SEI tags & hex
+                const perspKeys = Object.keys(st.perspCounts || {});
+                const perspMapStr = perspKeys.length
+                    ? perspKeys.map((k) => 'p' + k + ':' + st.perspCounts[k]).join(' ')
+                    : (pMeta && pMeta.persp >= 0 ? ('p' + pMeta.persp) : 'brak');
+                const seiApp = pMeta && pMeta.app >= 0 ? pMeta.app : st.lastApp;
+                const seiPersp = pMeta && pMeta.persp >= 0 ? pMeta.persp : st.lastPersp;
+                const seiHex = (pMeta && pMeta.sei) || st.lastSeiHex || '';
+
+                cv.roundRect(rx + 20, topY + 248, rw - 40, 102, 8, withAlpha('#ffffff', 0.04));
+                cv.text('SEI app=' + seiApp + ' persp=' + seiPersp + '  |  Liczniki: ' + perspMapStr.slice(0, 28), rx + 36, topY + 276, 15, M_CYAN, { font: 'bold' });
+                cv.text('SEI hex (1/2): ' + (seiHex ? seiHex.slice(0, 42) : '--'), rx + 36, topY + 306, 14, t.text);
+                cv.text('SEI hex (2/2): ' + (seiHex.length > 42 ? seiHex.slice(42, 84) : (st.lastError ? st.lastError.slice(0, 42) : '--')), rx + 36, topY + 332, 14, st.lastError && !seiHex ? WARN : t.dim);
+
+                // Card 4: Auto analysis of front_rear layout
+                const splitRatio = (pMeta && pMeta.splitRatio) || st.previewSplitRatio || 1.0;
+                let verdict = 'OCZEKIWANIE NA ANALIZE UKLADU...';
+                let verdictSub = 'Przelaczaj tryb P+T / Przod / Tyl i obserwuj obraz.';
+                let verdictCol = M_CYAN;
+
+                if (srcW > 0 && srcH > 0) {
+                    if (perspKeys.length >= 2) {
+                        verdict = 'NAPRZEMIENNE KLATKI (' + perspKeys.join('/') + ')';
+                        verdictSub = 'Rozne perspektywy w SEI | ' + resStr + ' | split=' + splitRatio.toFixed(1);
+                        verdictCol = GO;
+                    } else if (srcW >= srcH * 2 && splitRatio >= 2.2) {
+                        verdict = 'PRAWDOP. PODZIAL 2x POLOWKI (L+P)';
+                        verdictSub = 'Wyrazny szew w 50% obrazu (x' + splitRatio.toFixed(1) + ') dla ' + resStr;
+                        verdictCol = WARN;
+                    } else if (srcW >= srcH * 2) {
+                        verdict = 'PELNY KADR 8:3 (' + resStr + ')';
+                        verdictSub = 'Brak ostrego szwu w 50% (split=' + splitRatio.toFixed(1) + ')';
+                        verdictCol = GO;
+                    } else {
+                        verdict = 'POJEDYNCZY KADR 4:3 (' + resStr + ')';
+                        verdictSub = 'Perspektywa ' + seiPersp + ' | tryb ' + camMode;
+                        verdictCol = M_CYAN;
+                    }
+                }
+                cv.roundRect(rx + 20, topY + 360, rw - 40, 84, 8, withAlpha(verdictCol, 0.14));
+                cv.strokeRoundRect(rx + 20, topY + 360, rw - 40, 84, 8, 1.5, verdictCol);
+                cv.text('ANALIZA UKLADU (' + camMode + '):', rx + 36, topY + 385, 14, t.dim, { font: 'bold' });
+                cv.text(verdict, rx + 36, topY + 412, 18, verdictCol, { font: 'bold' });
+                cv.text(verdictSub.slice(0, 56), rx + 36, topY + 436, 14, t.text);
+            }
+
             function renderTab2_History(cv, t) {
                 const topY = 48;
                 const h = 456;
@@ -596,6 +912,8 @@ mgu.run({
                         svc.processOcrReading(pick, 'front', speed);
                     }
 
+                    refreshPreviewIfNeeded(isDemo);
+
                     const badges = [];
                     if (isDemo) badges.push({ text: 'DEMO', color: 'accent' });
                     if (svc.state.daemonConnected) badges.push({ text: svc.state.packets > 0 ? 'AVB LIVE' : 'DAEMON OK', color: svc.state.packets > 0 ? GO : M_CYAN });
@@ -607,7 +925,8 @@ mgu.run({
                     updateBarButtons();
                     G.frame(cv, t, TABS, activeTab, badges);
                     if (activeTab === 0) renderTab1_Monitor(cv, t, isDemo, speed);
-                    else if (activeTab === 1) renderTab2_History(cv, t);
+                    else if (activeTab === 1) renderTab_Preview(cv, t, isDemo, speed);
+                    else if (activeTab === 2) renderTab2_History(cv, t);
                     else renderTab3_Database(cv, t);
 
                     return ui.image('MAIN_GFX', cv);
