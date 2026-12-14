@@ -16,9 +16,10 @@ assert.strictEqual(pm.isValidPolishPlateFormat('1234567'), false);
 assert.strictEqual(pm.isValidPolishPlateFormat('AB'), false);
 assert.strictEqual(pm.isValidPolishPlateFormat('AAAAAAA'), false);
 
-// 3. Database loading (TSV & Seed) and lookups
+// 3. Database loading (TSV & Seed), ignoring unprefixed 'plate' header
 var db = new pm.PlateDatabase();
 var count = db.loadTsv([
+    'plate',
     '# plate\tbrand\tmodel\tcolor\tcounty\tprovince\tcameraSet\tupdatedAt',
     'SG4097X\tBMW\t330i\tGranatowy\tBytom\tSlaskie\tVideorapid 2a\t2026-12-11T23:35:33+01:00',
     'DGR471AJ\tSkoda\tSuperb\tCzarny\tWroclaw\tDolnoslaskie\tVideorapid 2a\t2026-12-11T23:36:12+01:00',

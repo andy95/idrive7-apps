@@ -137,6 +137,8 @@ PlateDatabase.prototype.add = function (record) {
     }
 };
 
+var HEADER_TOKENS = { PLATE: 1, REGISTRATION: 1, TABLICA: 1, NRREJ: 1, NUMER: 1 };
+
 PlateDatabase.prototype.loadTsv = function (tsvText) {
     this.clear();
     if (!tsvText) return 0;
@@ -146,6 +148,7 @@ PlateDatabase.prototype.loadTsv = function (tsvText) {
         if (!line || line.charAt(0) === '#') continue;
         var cols = line.split('\t');
         if (!cols[0]) continue;
+        if (HEADER_TOKENS[normalizePlate(cols[0])]) continue;
         this.add({
             plate: cols[0],
             brand: cols[1] || '',

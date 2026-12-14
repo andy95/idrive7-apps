@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "source": "plates.tsv",
-  "syncedAt": "2026-12-14T15:28:21Z",
-  "activeCount": 12,
-  "sha256": "00bf60fa4d173d6f7a7045967b387101a39ab730461e2bbeb75e535aa3c489cc"
+  "syncedAt": "2026-12-14T17:01:48Z",
+  "activeCount": 475,
+  "sha256": "417d0685d1672e61234bcae34b250f04524c5c1ab2dfc0ad56ea74793ba27227"
 }

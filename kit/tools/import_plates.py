@@ -35,6 +35,9 @@ def normalize_plate(value):
     return re.sub(r'[^A-Z0-9]', '', clean_ascii(value).upper())
 
 
+HEADER_TOKENS = {'PLATE', 'REGISTRATION', 'TABLICA', 'NRREJ', 'NUMER'}
+
+
 def load_tsv(path):
     records = []
     with open(path, 'r', encoding='utf-8') as f:
@@ -44,6 +47,8 @@ def load_tsv(path):
                 continue
             cols = line.split('\t')
             plate = normalize_plate(cols[0])
+            if plate in HEADER_TOKENS:
+                continue
             if len(plate) < 4 or len(plate) > 9:
                 continue
             records.append({

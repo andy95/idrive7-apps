@@ -851,7 +851,7 @@ mgu.run({
                     cv.roundRect(36, y, W - 72, 42, 6, withAlpha('#ffffff', idx === 0 ? 0.09 : 0.04));
                     cv.text(fmtTime(r.at), 48, y + 28, 20, t.dim, { font: 'num' });
                     cv.text(r.plate, 170, y + 28, 22, idx === 0 ? CRIT : '#ffffff', { font: 'bold' });
-                    cv.text(((r.brand || '') + ' ' + (r.model || '')).trim().slice(0, 24), 370, y + 28, 20, t.text);
+                    cv.text((((r.brand || '') + ' ' + (r.model || '')).trim() || 'Pojazd z bazy').slice(0, 24), 370, y + 28, 20, t.text);
                     cv.text(((r.color || '-') + ' | ' + (r.county || r.province || '-')).slice(0, 28), 760, y + 28, 19, t.dim);
                     cv.text(r.camera === 'rear' ? 'TYL' : 'PRZOD', 1200, y + 28, 19, M_CYAN, { font: 'bold' });
                     cv.text(r.matchType || 'exact', 1390, y + 28, 18, GO);
@@ -907,8 +907,10 @@ mgu.run({
 
                     if (isDemo && !svc.state.daemonConnected && Date.now() - lastDemoTick > 4500) {
                         lastDemoTick = Date.now();
-                        const demoReads = ['KR7A219', 'WA4821K', 'PO8042X'];
-                        const pick = demoReads[Math.floor(lastDemoTick / 4500) % demoReads.length];
+                        const keys = Array.from(svc.db.byPlate.keys());
+                        const pick = keys.length
+                            ? keys[Math.floor(lastDemoTick / 4500) % keys.length]
+                            : 'WA4821K';
                         svc.processOcrReading(pick, 'front', speed);
                     }
 

@@ -19,7 +19,7 @@ class ImportPlatesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tsv = os.path.join(tmp, 'plates.tsv')
             with open(tsv, 'w', encoding='utf-8') as f:
-                f.write('# plate\tbrand\tmodel\tcolor\tcounty\tprovince\n')
+                f.write('plate\n')
                 f.write('WX9001A\tBMW\t330i\tCzarny\tWarszawa\tMazowieckie\n')
                 f.write('# comment\n')
                 f.write('KR7002B\tSkoda\tSuperb\tSrebrny\tKrakow\tMalopolskie\n')
