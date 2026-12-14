@@ -3,9 +3,11 @@
 #include "../src/png_writer.hpp"
 #include "../src/rtp_h264.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace {
