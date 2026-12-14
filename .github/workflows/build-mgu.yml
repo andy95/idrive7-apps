@@ -28,6 +28,7 @@ jobs:
 
       - name: Build & test plate-guard-daemon in ubuntu:18.04 (glibc 2.27)
         run: |
+          set +e
           docker run --rm -v "$PWD:/src" -w /src/tools/plate-guard-daemon ubuntu:18.04 bash -lc '
             set -e
             apt-get update
@@ -40,7 +41,13 @@ jobs:
             cp build/plate-guard-daemon prebuilt/plate-guard-daemon
             chmod 0755 prebuilt/plate-guard-daemon
             make clean
-          '
+          ' 2>&1 | tee /tmp/mgu-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            ERR_TAIL=$(tail -n 30 /tmp/mgu-build.log | tr '\n' '|' | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=MGU build failed (exit $rc)::${ERR_TAIL}"
+            exit "$rc"
+          fi
 
       - name: Run JS and Python unit tests + build.py preview
         run: |
