@@ -1,0 +1,20 @@
+# Przykladowa testowa baza tablic dla Plate Guard (dane fikcyjne do testow offline)
+# Format kolumn (rozdzielane TAB):
+# plate	brand	model	color	county	province	cameraSet	updatedAt
+#
+# === SLOTY TESTOWE DO PODMIANY NA WLASNE AUTA NA PARKINGU ===
+# Podmien ponizsze 3 tablice na prawdziwe rejestracje zaparkowanych aut, aby sprawdzic OCR:
+WX1001T	TestCar	Slot 1	Czarny	Test-Parking	Mazowieckie	TEST-1	2026-12-14T12:00:00Z
+KR2002T	TestCar	Slot 2	Srebrny	Test-Parking	Malopolskie	TEST-2	2026-12-14T12:00:00Z
+GD3003T	TestCar	Slot 3	Niebieski	Test-Parking	Pomorskie	TEST-3	2026-12-14T12:00:00Z
+#
+# === FIKCYJNE PRZYKLADY ROZNYCH POLSKICH FORMATOW TABLIC ===
+WA4821K	BMW	330i	Granatowy	Warszawa	Mazowieckie	Demo	2026-12-01T10:00:00Z
+WPR5190A	Skoda	Superb	Czarny	Pruszkow	Mazowieckie	Demo	2026-12-01T10:00:00Z
+PO8042X	Cupra	Leon	Szary	Poznan	Wielkopolskie	Demo	2026-12-01T10:00:00Z
+DW7319M	Volkswagen	Passat	Bialy	Wroclaw	Dolnoslaskie	Demo	2026-12-01T10:00:00Z
+SK6108E	Kia	Stinger	Czerwony	Katowice	Slaskie	Demo	2026-12-01T10:00:00Z
+KR9412Y	Hyundai	i30	Srebrny	Krakow	Malopolskie	Demo	2026-12-01T10:00:00Z
+EL5520P	Opel	Insignia	Granatowy	Lodz	Lodzkie	Demo	2026-12-01T10:00:00Z
+ZS3091L	Ford	Focus	Czarny	Szczecin	Zachodniopomorskie	Demo	2026-12-01T10:00:00Z
+LU4187C	Toyota	Corolla	Szary	Lublin	Lubelskie	Demo	2026-12-01T10:00:00Z
