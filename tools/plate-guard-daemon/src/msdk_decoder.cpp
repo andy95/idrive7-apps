@@ -57,7 +57,8 @@ struct MsdkDecoder::Impl {
         mfxLib = dlopen("libmfxhw64.so", RTLD_NOW | RTLD_LOCAL);
         if (!vaLib || !vaDrmLib || !mfxLib) {
             if (err) {
-                *err = std::string("dlopen VA/MSDK failed: ") + (dlerror() ? dlerror() : "missing library");
+                const char *dlErr = dlerror();
+                *err = std::string("dlopen VA/MSDK failed: ") + (dlErr ? dlErr : "missing library");
             }
             unloadLibs();
             return false;

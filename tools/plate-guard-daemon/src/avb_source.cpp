@@ -35,7 +35,10 @@ bool AvbSource::start(const std::string &streamRole, PacketCallback cb, std::str
     if (!dlHandle_) {
         dlHandle_ = dlopen("libias-media_transport-avb_ufipc_bridge.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!dlHandle_) {
-            if (err) *err = std::string("dlopen libias-media_transport-avb_ufipc_bridge.so.1 failed: ") + (dlerror() ? dlerror() : "unknown");
+            if (err) {
+                const char *dlErr = dlerror();
+                *err = std::string("dlopen libias-media_transport-avb_ufipc_bridge.so.1 failed: ") + (dlErr ? dlErr : "unknown");
+            }
             return false;
         }
         fnCreate_ = reinterpret_cast<decltype(fnCreate_)>(dlsym(dlHandle_, "ias_avbbridge_create_receiver"));
