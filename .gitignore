@@ -46,3 +46,4 @@ kit/tools/.font-cache/
 /kit/renderd/core
 /apps/zf8hp/data/
 egs-snapshot*.json
+tools/plate-guard-daemon/build/

@@ -1,0 +1,94 @@
+'use strict';
+var assert = require('assert');
+var cc = require('../../apps/plate_guard/cam_control');
+
+// 1. State predicates
+assert.strictEqual(cc.isFactoryView({ application: 'TOPREARVIEW', mode: 'BIRDSEYE_VIEW', perspective: 1 }), true);
+assert.strictEqual(cc.isFactoryView({ application: 'RFK', mode: 'RFK_REARVIEW', perspective: 2 }), true);
+assert.strictEqual(cc.isFactoryView({ application: 'DR_ACTIVE', mode: 'MODE_MOSAIK', perspective: 5 }), false);
+assert.strictEqual(cc.isNotReady({ application: 'SIGNAL_UNFILLED', perspective: 255 }), true);
+assert.strictEqual(cc.isOff({ application: 'OFF', mode: 'FIXED_CAMERA', perspective: 0 }), true);
+
+// 2. Polite yielding & ICAM -> XView3D fallback simulation
+var calls = [];
+var ecuState = { application: 'OFF', mode: 'FIXED_CAMERA', perspective: 0 };
+
+var builders = {
+    buildAndInitTypedProxy: function (iface) {
+        if (iface.indexOf('ICAM2Proxy') >= 0) {
+            return Promise.resolve({
+                currentState: {
+                    getValue: function () { return Promise.resolve(ecuState); }
+                },
+                clientAttach: function (a) {
+                    calls.push(['attach', a.type]);
+                    return Promise.resolve({ cookie: 42 });
+                },
+                changeState: function (a) {
+                    calls.push(['changeState', a.desiredState.perspective]);
+                    return Promise.resolve();
+                },
+                clientDetach: function (a) {
+                    calls.push(['detach', a.cookie]);
+                    return Promise.resolve();
+                }
+            });
+        }
+        return Promise.resolve({
+            CurrentState: {
+                getValue: function () { return Promise.resolve(ecuState); }
+            },
+            changePerspective: function (a) {
+                calls.push(['xv', a.xView3DState.perspective]);
+                return Promise.resolve();
+            }
+        });
+    }
+};
+
+var ctrl = new cc.CameraController({
+    someipBuilders: builders,
+    cameraMode: 'front_rear',
+    setTimer: function () { return { id: 1 }; },
+    clearTimer: function () {}
+});
+
+ctrl.start().then(function () {
+    assert.strictEqual(ctrl.status().state, 'REQUESTING_ICAM');
+    assert.strictEqual(calls[0][0], 'attach');
+    assert.strictEqual(calls[1][1], 5);
+
+    // Parking view appears -> must yield & detach immediately!
+    ecuState = { application: 'TOPREARVIEW', mode: 'BIRDSEYE_VIEW', perspective: 1 };
+    return ctrl.tick();
+}).then(function () {
+    assert.strictEqual(ctrl.status().state, 'YIELDING_PARKING');
+    assert.strictEqual(calls[calls.length - 1][0], 'detach');
+
+    // Back to OFF, ICAM ignores 3 times -> XView3D fallback kicks in
+    ecuState = { application: 'OFF', mode: 'FIXED_CAMERA', perspective: 0 };
+    return ctrl.tick();
+}).then(function () { return ctrl.tick(); })
+  .then(function () { return ctrl.tick(); })
+  .then(function () {
+    assert.strictEqual(ctrl.status().via, 'XView3D');
+    assert.strictEqual(calls[calls.length - 1][0], 'xv');
+    assert.strictEqual(calls[calls.length - 1][1], 7);
+
+    // ECU applies perspective 7 -> status ACTIVE
+    ecuState = { application: 'DR_ACTIVE', mode: 'MODE_MOSAIK', perspective: 7 };
+    return ctrl.tick();
+}).then(function () {
+    assert.strictEqual(ctrl.status().state, 'ACTIVE');
+    return ctrl.stop();
+}).then(function () {
+    // On stop, XView3D restores OFF
+    assert.strictEqual(calls[calls.length - 1][0], 'xv');
+    assert.strictEqual(calls[calls.length - 1][1], 0);
+    if (typeof print === 'function') print('test_cam_control.js: ALL PASSED');
+    else console.log('test_cam_control.js: ALL PASSED');
+}).catch(function (e) {
+    if (typeof print === 'function') print('FAIL: ' + (e && e.stack || e));
+    else console.error(e);
+    if (typeof process !== 'undefined') process.exit(1);
+});

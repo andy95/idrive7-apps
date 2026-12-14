@@ -1,0 +1,28 @@
+CXX ?= g++
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -pthread -Isrc
+LDFLAGS ?= -pthread -ldl -lz
+
+SRCS = src/main.cpp src/rtp_h264.cpp src/h264_meta.cpp src/avb_source.cpp \
+       src/msdk_decoder.cpp src/png_writer.cpp src/diag_capture.cpp src/ipc_server.cpp
+
+TEST_SRCS = test/test_daemon.cpp src/rtp_h264.cpp src/h264_meta.cpp \
+            src/png_writer.cpp src/diag_capture.cpp
+
+all: build/plate-guard-daemon
+
+build/plate-guard-daemon: $(SRCS)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+
+build/test_daemon: $(TEST_SRCS)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $(TEST_SRCS) $(LDFLAGS)
+
+test: build/test_daemon build/plate-guard-daemon
+	./build/test_daemon
+	./build/plate-guard-daemon --self-test
+
+clean:
+	rm -rf build
+
+.PHONY: all test clean

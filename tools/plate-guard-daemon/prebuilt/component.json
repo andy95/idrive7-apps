@@ -1,0 +1,26 @@
+{
+  "id": "plate-guard-daemon",
+  "kind": "tool",
+  "version": "0.1.0",
+  "title": "Plate Guard AVB/OCR Daemon",
+  "description": "Natywny daemon AVB + Intel MSDK dla Plate Guard: odbior strumienia kamer przod/tyl podczas jazdy, dekodowanie sprzetowe i zrzuty diagnostyczne (Etap 1).",
+  "optional": true,
+  "uninstallable": true,
+  "mguHmi": ["ID7"],
+  "requires": {
+    "mgu-deploy": "0.6.1"
+  },
+  "files": [
+    { "path": "plate-guard-daemon", "from": "plate-guard-daemon", "mode": "0755" },
+    { "path": "LICENSE", "from": "LICENSE", "mode": "0644" }
+  ],
+  "units": [
+    { "name": "plate-guard-daemon.service", "from": "plate-guard-daemon.service" }
+  ],
+  "enable": [
+    { "unit": "plate-guard-daemon.service", "target": "multi-user.target" }
+  ],
+  "recmgr": ["plate-guard-daemon"],
+  "crashNames": ["plate-guard-daemon"],
+  "restart": ["plate-guard-daemon.service"]
+}

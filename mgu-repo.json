@@ -42,6 +42,13 @@
         "checkAfterSeconds": 120,
         "healthySeconds": 60
       }
+    },
+    {
+      "id": "plate-guard-daemon",
+      "path": "tools/plate-guard-daemon/prebuilt",
+      "title": "Plate Guard AVB/OCR Daemon",
+      "description": "Natywny daemon AVB + Intel MSDK dla Plate Guard: odbior strumienia kamer i zrzuty diagnostyczne.",
+      "mguHmi": ["ID7"]
     }
   ]
 }

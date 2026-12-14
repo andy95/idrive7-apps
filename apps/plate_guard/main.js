@@ -1,11 +1,12 @@
 'use strict';
 /**
  * Plate Guard - Offline skaner tablic rejestracyjnych (ALPR/OCR) z kamer przod/tyl
- * dla BMW iDrive 7 (MGU), porownujacy odczyty z lokalna baza nieoznakowany.pl.
+ * dla BMW iDrive 7 (MGU), porownujacy odczyty z lokalna baza plates.tsv / seed.pack.
  *
- * Etap 0: Szkielet aplikacji HMI (1600x520), autostart/background hook, lokalna baza
- * offline (seed.pack + dataDir/plates.tsv), silnik normalizacji/fuzzy matchingu,
- * historia wykryc i bezpieczny tryb demo.
+ * Etap 1:
+ *  - Sterowanie ECU kamer (ICAM2Proxy + fallback XView3D) z ustepowaniem PDC/360
+ *  - Polaczenie IPC z natywnym daemonem AVB + Intel MSDK (/run/plate-guard/ctl.sock)
+ *  - Zrzut diagnostyczny klatek PNG + logowanie dokladnej rozdzielczosci, FPS i tagow SEI
  */
 const fs = require('fs');
 const net = require('net');
@@ -21,12 +22,12 @@ const {
     normalizePlate,
     isValidPolishPlateFormat
 } = require('./plate_matcher');
+const { CameraController } = require('./cam_control');
 
 const W = 1600, H = 520;
 const GO = '#2fd27a';
 const WARN = '#f59e0b';
 const CRIT = '#ef4444';
-const BLUE = '#0066b1';
 const M_CYAN = '#00a3e0';
 const DAEMON_SOCK = '/run/plate-guard/ctl.sock';
 
@@ -59,6 +60,14 @@ function fmtTime(ts) {
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
 
+function getSomeipBuilders() {
+    try {
+        return require('oap-sdk').someipBuilders;
+    } catch (e) {
+        return null;
+    }
+}
+
 function createService(bg) {
     const { log, settings, dataDir } = bg;
     const db = new PlateDatabase();
@@ -72,10 +81,27 @@ function createService(bg) {
         dbSyncedAt: '-',
         dbSha: '-',
         daemonConnected: false,
-        daemonStatus: 'Oczekuje na instalacje daemona AVB/OCR (Etap 1)',
+        daemonStatus: 'Oczekuje na daemon plate-guard-daemon',
+        avbUp: false,
+        msdkUp: false,
         cameraState: 'STANDBY',
-        frontFps: 0,
-        rearFps: 0,
+        streamWidth: 0,
+        streamHeight: 0,
+        spsWidth: 0,
+        spsHeight: 0,
+        streamFps: 0,
+        lastApp: -1,
+        lastPersp: -1,
+        lastSeiHex: '',
+        perspCounts: {},
+        packets: 0,
+        gaps: 0,
+        decodedFrames: 0,
+        capturing: false,
+        capturedCount: 0,
+        captureDir: '/var/opt/plate-guard/captures',
+        lastError: '',
+        icamStatus: { state: 'IDLE', ecu: '-', via: 'ICAM2Proxy', perspective: 5 },
         lastScannedPlate: '--',
         lastScannedCam: '-',
         lastScannedAt: 0,
@@ -91,12 +117,11 @@ function createService(bg) {
 
     function loadDatabase() {
         try { fs.mkdirSync(dataDir, { recursive: true }); } catch (e) { /* ok */ }
-        // 1. Prefer user-updated TSV in persistent dataDir
         try {
             if (fs.existsSync(dbTsvFile)) {
                 const count = db.loadTsv(fs.readFileSync(dbTsvFile, 'utf8'));
                 if (count > 0) {
-                    state.dbSource = 'lokalna (aktualizowana)';
+                    state.dbSource = 'lokalna (plates.tsv)';
                     if (fs.existsSync(dbMetaFile)) {
                         const meta = JSON.parse(fs.readFileSync(dbMetaFile, 'utf8'));
                         state.dbSyncedAt = meta.syncedAt || '-';
@@ -110,7 +135,6 @@ function createService(bg) {
             log.warn('loadDatabase dataDir failed: ' + (e && e.message || e));
         }
 
-        // 2. Fallback to bundled offline seed (seed.pack or seed/ folder)
         try {
             const seed = pack.open(path.join(__dirname, 'seed'));
             if (seed.has('plates.json')) {
@@ -202,6 +226,16 @@ function createService(bg) {
 
     let daemonSock = null;
     let daemonTimer = null;
+    function sendToDaemon(obj) {
+        if (!daemonSock || daemonSock.destroyed || !state.daemonConnected) return false;
+        try {
+            daemonSock.write(JSON.stringify(obj) + '\n');
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
     function connectDaemon() {
         if (daemonSock || !fs.existsSync(DAEMON_SOCK)) {
             state.daemonConnected = false;
@@ -214,7 +248,8 @@ function createService(bg) {
             sock.setEncoding('utf8');
             sock.on('connect', () => {
                 state.daemonConnected = true;
-                state.daemonStatus = 'Polaczono z daemonem AVB/OCR';
+                state.daemonStatus = 'Polaczono z daemonem AVB/MSDK';
+                sendToDaemon({ op: 'mode', cameraMode: settings.get('cameraMode') || 'front_rear' });
             });
             sock.on('data', (chunk) => {
                 buf += chunk;
@@ -226,9 +261,25 @@ function createService(bg) {
                     try {
                         const msg = JSON.parse(line);
                         if (msg.type === 'status') {
+                            state.avbUp = !!msg.avbUp;
+                            state.msdkUp = !!msg.msdkUp;
                             state.cameraState = msg.cameraState || state.cameraState;
-                            state.frontFps = Number(msg.frontFps) || 0;
-                            state.rearFps = Number(msg.rearFps) || 0;
+                            state.streamWidth = Number(msg.width) || 0;
+                            state.streamHeight = Number(msg.height) || 0;
+                            state.spsWidth = Number(msg.spsWidth) || 0;
+                            state.spsHeight = Number(msg.spsHeight) || 0;
+                            state.streamFps = Number(msg.fps) || 0;
+                            state.lastApp = msg.lastApp != null ? msg.lastApp : -1;
+                            state.lastPersp = msg.lastPersp != null ? msg.lastPersp : -1;
+                            state.lastSeiHex = msg.lastSeiHex || '';
+                            state.perspCounts = msg.perspCounts || {};
+                            state.packets = Number(msg.packets) || 0;
+                            state.gaps = Number(msg.gaps) || 0;
+                            state.decodedFrames = Number(msg.decodedFrames) || 0;
+                            state.capturing = !!msg.capturing;
+                            state.capturedCount = Number(msg.capturedCount) || 0;
+                            if (msg.captureDir) state.captureDir = msg.captureDir;
+                            state.lastError = msg.lastError || '';
                         } else if (msg.type === 'ocr' && msg.plate) {
                             processOcrReading(msg.plate, msg.camera || 'front', msg.speedKmh);
                         }
@@ -246,26 +297,50 @@ function createService(bg) {
         }
     }
 
+    const camCtrl = new CameraController({
+        log: (m) => log.info(m),
+        someipBuilders: getSomeipBuilders(),
+        cameraMode: settings.get('cameraMode') || 'front_rear',
+        enabled: settings.get('bgScan') !== false,
+        onChange: (st) => { state.icamStatus = st; }
+    });
+
     function startDaemonsLater() {
         setTimeout(() => {
             connectDaemon();
             daemonTimer = setInterval(connectDaemon, 5000);
             if (daemonTimer.unref) daemonTimer.unref();
+            camCtrl.start().catch((e) => log.warn('camCtrl start: ' + (e && e.message || e)));
         }, 2000);
     }
 
     loadDatabase();
     loadHistory();
-    settings.onChange((k) => {
+    settings.onChange((k, val) => {
         if (k === 'confirmFrames' || k === 'cooldownSec') syncTrackerSettings();
+        if (k === 'cameraMode') {
+            camCtrl.setMode(val || 'front_rear');
+            sendToDaemon({ op: 'mode', cameraMode: val || 'front_rear' });
+        }
+        if (k === 'bgScan') {
+            camCtrl.setEnabled(val !== false);
+        }
     });
 
     return {
         db,
         state,
+        camCtrl,
         loadDatabase,
         processOcrReading,
         startDaemonsLater,
+        requestCapture(count) {
+            return sendToDaemon({
+                op: 'capture',
+                count: count || 6,
+                tag: settings.get('cameraMode') || 'front_rear'
+            });
+        },
         triggerDemoAlert(speedKmh) {
             const samples = ['WA4821K', 'PO8042X', 'WPR5190A', 'WX1001T'];
             let chosen = samples[state.demoIndex % samples.length];
@@ -274,11 +349,11 @@ function createService(bg) {
                 const it = db.byPlate.keys().next();
                 if (!it.done) chosen = it.value;
             }
-            // Simulate fuzzy OCR read (e.g. 0 -> O) when fuzzy mode is enabled
             const ocrSim = (settings.get('matchMode') === 'fuzzy' && chosen.indexOf('0') >= 0)
                 ? chosen.replace('0', 'O')
                 : chosen;
-            const cam = (settings.get('cameraMode') === 'front_only') ? 'front' : (state.demoIndex % 2 === 0 ? 'rear' : 'front');
+            const mode = settings.get('cameraMode') || 'front_rear';
+            const cam = mode === 'front_only' ? 'front' : (mode === 'rear_only' ? 'rear' : (state.demoIndex % 2 === 0 ? 'rear' : 'front'));
             return processOcrReading(ocrSim, cam, speedKmh, { force: true });
         }
     };
@@ -305,9 +380,13 @@ mgu.run({
             let lastDemoTick = 0;
 
             function updateBarButtons() {
-                if (activeTab === 0) ui.text('BTN_ACTION', 'Test alertu');
-                else if (activeTab === 1) ui.text('BTN_ACTION', 'Wyczysc liste');
-                else ui.text('BTN_ACTION', 'Przeladuj baze');
+                if (activeTab === 0) {
+                    ui.text('BTN_ACTION', svc.state.daemonConnected ? 'Zrzut diag. (6 kl.)' : 'Test alertu');
+                } else if (activeTab === 1) {
+                    ui.text('BTN_ACTION', 'Wyczysc liste');
+                } else {
+                    ui.text('BTN_ACTION', 'Przeladuj baze');
+                }
             }
 
             const flipNext = () => { activeTab = (activeTab + 1) % TABS.length; updateBarButtons(); render(); };
@@ -325,7 +404,8 @@ mgu.run({
             ui.onClick('BTN_ACTION', () => {
                 const speed = car.data().speed || 48;
                 if (activeTab === 0) {
-                    svc.triggerDemoAlert(speed);
+                    if (svc.state.daemonConnected) svc.requestCapture(6);
+                    else svc.triggerDemoAlert(speed);
                 } else if (activeTab === 1) {
                     svc.state.history = [];
                     svc.state.activeAlert = null;
@@ -338,6 +418,15 @@ mgu.run({
                 render();
             });
 
+            ctx.onTap((x, y) => {
+                // On Tab 1, tapping the diagnostic capture status card triggers 6-frame PNG capture
+                if (activeTab === 0 && x >= 36 && x <= 800 && y >= 318 && y <= 490) {
+                    if (svc.state.daemonConnected) svc.requestCapture(6);
+                    else svc.triggerDemoAlert(car.data().speed || 48);
+                    render();
+                }
+            });
+
             function renderTab1_Monitor(cv, t, isDemo, speed) {
                 const topY = 48;
                 const leftW = 800;
@@ -345,50 +434,57 @@ mgu.run({
                 const st = svc.state;
                 const camMode = settings.get('cameraMode') || 'front_rear';
 
-                G.panel(cv, t, 16, topY, leftW, h, 'STATUS SKANOWANIA KAMER (OFFLINE ALPR)');
+                G.panel(cv, t, 16, topY, leftW, h, 'DIAGNOSTYKA STRUMIENIA KAMER (ETAP 1)');
 
-                const camLabel = camMode === 'front_only' ? 'TYLKO PRZOD (1280x480)' : 'PRZOD + TYL (640x480)';
-                const daemonCol = st.daemonConnected ? GO : (isDemo ? M_CYAN : WARN);
-                const daemonTxt = st.daemonConnected ? 'AKTYWNY (AVB + MSDK)' : (isDemo ? 'SYMULACJA DEMO (ETAP 0)' : 'BRAK DAEMONA (ETAP 1)');
+                const daemonCol = st.daemonConnected ? (st.packets > 0 ? GO : M_CYAN) : (isDemo ? M_CYAN : WARN);
+                const daemonTxt = st.daemonConnected
+                    ? (st.packets > 0 ? 'AKTYWNY STRUMIEN AVB + MSDK' : 'POLACZONO (OCZEKUJE NA AVB)')
+                    : (isDemo ? 'SYMULACJA DEMO (BRAK DAEMONA)' : 'BRAK DAEMONA plate-guard-daemon');
 
-                cv.roundRect(36, topY + 62, leftW - 40, 74, 8, withAlpha(daemonCol, 0.14));
-                cv.strokeRoundRect(36, topY + 62, leftW - 40, 74, 8, 1.5, daemonCol);
-                cv.text('SILNIK OCR:', 54, topY + 92, 18, t.dim, { font: 'bold' });
-                cv.text(daemonTxt, 180, topY + 92, 22, daemonCol, { font: 'bold' });
-                cv.text('TRYB: ' + camLabel + '   |   PREDKOSC: ' + Math.round(speed) + ' km/h', 54, topY + 122, 18, t.text);
+                cv.roundRect(36, topY + 58, leftW - 40, 76, 8, withAlpha(daemonCol, 0.14));
+                cv.strokeRoundRect(36, topY + 58, leftW - 40, 76, 8, 1.5, daemonCol);
+                cv.text('DAEMON AVB:', 54, topY + 86, 18, t.dim, { font: 'bold' });
+                cv.text(daemonTxt, 195, topY + 86, 20, daemonCol, { font: 'bold' });
+                cv.text('ECU ICAM: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', ' + st.icamStatus.via + ') | ' + Math.round(speed) + ' km/h', 54, topY + 118, 17, t.text);
 
-                // Camera cards
+                // Telemetry boxes: Resolution / FPS and SEI / Perspectives
                 const cardW = (leftW - 56) / 2;
-                const fFps = st.daemonConnected ? st.frontFps : (isDemo ? 3.0 : 0);
-                const rFps = st.daemonConnected ? st.rearFps : (isDemo && camMode !== 'front_only' ? 3.0 : 0);
-                const cams = [
-                    { name: 'KAMERA PRZOD', active: fFps > 0, fps: fFps, res: camMode === 'front_only' ? '1280x480' : '640x480' },
-                    { name: 'KAMERA TYL', active: camMode !== 'front_only' && rFps > 0, fps: rFps, res: camMode === 'front_only' ? 'WYLACZONA' : '640x480' }
-                ];
-                cams.forEach((c, idx) => {
-                    const cx = 36 + idx * (cardW + 16);
-                    const cy = topY + 152;
-                    const col = c.active ? GO : t.dim;
-                    cv.roundRect(cx, cy, cardW, 108, 8, withAlpha('#ffffff', 0.04));
-                    cv.strokeRoundRect(cx, cy, cardW, 108, 8, 1.5, withAlpha(col, 0.6));
-                    cv.text(c.name, cx + 18, cy + 32, 19, t.text, { font: 'bold' });
-                    cv.text(c.active ? c.fps.toFixed(1) + ' fps' : 'STANDBY', cx + 18, cy + 72, 30, col, { font: 'num' });
-                    cv.text(c.res, cx + cardW - 18, cy + 72, 18, t.dim, { align: 'right' });
-                });
+                const resStr = st.streamWidth > 0 ? (st.streamWidth + 'x' + st.streamHeight) : (isDemo ? '1280x480' : '--');
+                const fpsStr = st.streamFps > 0 ? (st.streamFps.toFixed(1) + ' fps') : (isDemo ? '29.8 fps' : '0.0 fps');
+                const perspKeys = Object.keys(st.perspCounts || {});
+                const perspSummary = perspKeys.length
+                    ? perspKeys.map((k) => 'p' + k + ':' + st.perspCounts[k]).join(' ')
+                    : (st.lastPersp >= 0 ? ('p' + st.lastPersp) : (isDemo ? 'p5:120 p6:118' : 'brak tagow'));
 
-                // Last scanned plate box
-                const scanY = topY + 278;
-                cv.roundRect(36, scanY, leftW - 40, 158, 8, withAlpha('#ffffff', 0.04));
-                cv.strokeRoundRect(36, scanY, leftW - 40, 158, 8, 1, withAlpha('#ffffff', 0.14));
-                cv.text('OSTATNI ODCZYT OCR:', 54, scanY + 34, 18, t.dim, { font: 'bold' });
-                cv.text(st.lastScannedPlate || '--', 54, scanY + 96, 54, M_CYAN, { font: 'num' });
-                cv.text('KAMERA: ' + String(st.lastScannedCam || '-').toUpperCase(), 54, scanY + 136, 18, t.dim);
-                cv.text('BAZA: ' + svc.db.count + ' POJAZDOW (' + st.dbSource + ')', leftW - 24, scanY + 136, 18, t.text, { align: 'right' });
+                cv.roundRect(36, topY + 148, cardW, 108, 8, withAlpha('#ffffff', 0.04));
+                cv.strokeRoundRect(36, topY + 148, cardW, 108, 8, 1.5, withAlpha(M_CYAN, 0.6));
+                cv.text('ROZDZIELCZOSC I FPS', 52, topY + 178, 17, t.dim, { font: 'bold' });
+                cv.text(resStr + ' @ ' + fpsStr, 52, topY + 216, 26, GO, { font: 'num' });
+                cv.text('SPS: ' + (st.spsWidth || 0) + 'x' + (st.spsHeight || 0) + ' | Pakiety: ' + st.packets + ' (luki ' + st.gaps + ')', 52, topY + 242, 15, t.dim);
+
+                const rxCard = 36 + cardW + 16;
+                cv.roundRect(rxCard, topY + 148, cardW, 108, 8, withAlpha('#ffffff', 0.04));
+                cv.strokeRoundRect(rxCard, topY + 148, cardW, 108, 8, 1.5, withAlpha(M_CYAN, 0.6));
+                cv.text('TAGI SEI / PERSPEKTYWY', rxCard + 16, topY + 178, 17, t.dim, { font: 'bold' });
+                cv.text(perspSummary.slice(0, 26), rxCard + 16, topY + 216, 22, M_CYAN, { font: 'bold' });
+                cv.text('Tryb: ' + camMode + ' | Dekod: ' + st.decodedFrames, rxCard + 16, topY + 242, 15, t.dim);
+
+                // Diagnostic capture & OCR status box
+                const scanY = topY + 270;
+                cv.roundRect(36, scanY, leftW - 40, 170, 8, withAlpha('#ffffff', 0.04));
+                cv.strokeRoundRect(36, scanY, leftW - 40, 170, 8, 1, withAlpha(st.capturing ? CRIT : '#ffffff', st.capturing ? 0.8 : 0.14));
+                cv.text('ZRZUT DIAGNOSTYCZNY KLATEK + OSTATNI OCR', 54, scanY + 30, 17, t.dim, { font: 'bold' });
+                cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zapisane zrzuty: ' + st.capturedCount + '  (Kliknij dolny przycisk / kafelek)'),
+                    54, scanY + 64, 21, st.capturing ? CRIT : GO, { font: 'bold' });
+                cv.text('Folder: ' + st.captureDir, 54, scanY + 94, 16, t.dim);
+                cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 122, 15, st.lastError ? WARN : t.dim);
+                cv.text('Ostatni OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']',
+                    54, scanY + 152, 18, M_CYAN, { font: 'bold' });
 
                 // Right panel: active alert or ready card
                 const rx = 836;
                 const rw = 748;
-                G.panel(cv, t, rx, topY, rw, h, 'OSTATNI ALERT NIEOZNAKOWANY');
+                G.panel(cv, t, rx, topY, rw, h, 'OSTATNI ALERT / TEST BAZY');
 
                 const alert = st.activeAlert || st.history[0];
                 const isFresh = alert && Date.now() < st.activeAlertUntil;
@@ -397,7 +493,7 @@ mgu.run({
                     cv.roundRect(rx + 22, topY + 62, rw - 44, 240, 10, withAlpha(acol, isFresh ? 0.22 : 0.10));
                     cv.strokeRoundRect(rx + 22, topY + 62, rw - 44, 240, 10, 2.5, acol);
 
-                    cv.text(isFresh ? 'WYKRYTO NIEOZNAKOWANY RADIOWOZ!' : 'OSTATNIE ZDARZENIE (' + fmtTime(alert.at) + ')', rx + 42, topY + 98, 22, acol, { font: 'bold' });
+                    cv.text(isFresh ? 'WYKRYTO POJAZD Z BAZY!' : 'OSTATNIE ZDARZENIE (' + fmtTime(alert.at) + ')', rx + 42, topY + 98, 22, acol, { font: 'bold' });
                     cv.text(alert.plate, rx + 42, topY + 168, 62, '#ffffff', { font: 'num' });
                     cv.text((alert.brand + ' ' + alert.model).trim() || 'Nieznany model', rx + 42, topY + 216, 28, t.text, { font: 'bold' });
                     cv.text('Kolor: ' + (alert.color || '-') + '  |  Rejon: ' + (alert.county || alert.province || '-'), rx + 42, topY + 252, 20, t.dim);
@@ -405,14 +501,15 @@ mgu.run({
                 } else {
                     cv.roundRect(rx + 22, topY + 62, rw - 44, 240, 10, withAlpha(GO, 0.10));
                     cv.strokeRoundRect(rx + 22, topY + 62, rw - 44, 240, 10, 1.5, withAlpha(GO, 0.5));
-                    cv.text('BRAK WYKRYC W TEJ SESJI', rx + rw / 2, topY + 150, 30, GO, { align: 'center', font: 'bold' });
-                    cv.text('Nacisnij dolny przycisk "Test alertu", aby przetestowac baze i UI', rx + rw / 2, topY + 196, 19, t.dim, { align: 'center' });
+                    cv.text('GOTOWY DO TESTU W AUCIE', rx + rw / 2, topY + 148, 28, GO, { align: 'center', font: 'bold' });
+                    cv.text('Etap 1 zbiera zrzuty 1280x480 / 640x480 i tagi SEI.', rx + rw / 2, topY + 194, 19, t.dim, { align: 'center' });
+                    cv.text('OCR na zywo w C++ dojdzie w Etapie 2.', rx + rw / 2, topY + 226, 18, M_CYAN, { align: 'center' });
                 }
 
-                cv.text('REGULY OCHRONY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
-                cv.text('• Potwierdzenie: min. ' + (settings.get('confirmFrames') || 2) + ' klatki | Cooldown: ' + (settings.get('cooldownSec') || 90) + ' s', rx + 24, topY + 370, 19, t.text);
-                cv.text('• Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne'), rx + 24, topY + 402, 19, t.text);
-                cv.text('• Autostart: ' + (settings.get('bgScan') !== false ? 'WLACZONY' : 'WYLACZONY') + '  |  Audio: ' + (settings.get('soundAlert') !== false ? 'TAK' : 'NIE'), rx + 24, topY + 434, 19, t.text);
+                cv.text('BEZPIECZENSTWO I REGULY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
+                cv.text('• Ustepowanie PDC/360: AKTYWNE | Limit CPU daemona: 35%', rx + 24, topY + 370, 19, t.text);
+                cv.text('• Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Potw: ' + (settings.get('confirmFrames') || 2) + ' kl.', rx + 24, topY + 402, 19, t.text);
+                cv.text('• Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
 
             function renderTab2_History(cv, t) {
@@ -460,8 +557,10 @@ mgu.run({
                 cv.text('Etap 4 doda opcjonalne pobieranie wlasnego pliku URL po Wi-Fi.', 40, topY + 355, 18, t.dim);
 
                 G.panel(cv, t, 810, topY, 774, h, 'USTAWIENIA DETEKCJI I ALERTOW');
+                const camMode = settings.get('cameraMode') || 'front_rear';
+                const camTxt = camMode === 'front_only' ? 'Tylko Przod (1280x480)' : (camMode === 'rear_only' ? 'Tylko Tyl (1280x480)' : 'Przod + Tyl (persp 5)');
                 const items = [
-                    ['Tryb kamer', (settings.get('cameraMode') || 'front_rear') === 'front_only' ? 'Tylko Przod (1280x480)' : 'Przod + Tyl (640x480)'],
+                    ['Tryb kamer', camTxt],
                     ['Dopasowanie OCR', (settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B)' : 'Tylko dokladne'],
                     ['Potwierdzenie', (settings.get('confirmFrames') || 2) + ' klatki'],
                     ['Cooldown alertu', (settings.get('cooldownSec') || 90) + ' s'],
@@ -490,20 +589,22 @@ mgu.run({
                     const isDemo = settings.get('demo') === 'on' || (settings.get('demo') === 'auto' && d.demo && !car.carPresent());
                     const speed = G.isNum(d.speed) ? d.speed : (isDemo ? 54 : 0);
 
-                    if (isDemo && Date.now() - lastDemoTick > 4500) {
+                    if (isDemo && !svc.state.daemonConnected && Date.now() - lastDemoTick > 4500) {
                         lastDemoTick = Date.now();
-                        const demoReads = ['KR7A219', 'WA99412', 'SG4097X', 'PO312XY'];
+                        const demoReads = ['KR7A219', 'WA4821K', 'PO8042X'];
                         const pick = demoReads[Math.floor(lastDemoTick / 4500) % demoReads.length];
                         svc.processOcrReading(pick, 'front', speed);
                     }
 
                     const badges = [];
                     if (isDemo) badges.push({ text: 'DEMO', color: 'accent' });
+                    if (svc.state.daemonConnected) badges.push({ text: svc.state.packets > 0 ? 'AVB LIVE' : 'DAEMON OK', color: svc.state.packets > 0 ? GO : M_CYAN });
                     badges.push({ text: svc.db.count + ' AUT', color: GO });
                     if (svc.state.activeAlert && Date.now() < svc.state.activeAlertUntil) {
                         badges.push({ text: 'ALERT: ' + svc.state.activeAlert.plate, color: CRIT });
                     }
 
+                    updateBarButtons();
                     G.frame(cv, t, TABS, activeTab, badges);
                     if (activeTab === 0) renderTab1_Monitor(cv, t, isDemo, speed);
                     else if (activeTab === 1) renderTab2_History(cv, t);

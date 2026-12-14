@@ -1,0 +1,5 @@
+Plate Guard AVB/OCR Daemon
+Copyright (C) 2026 andy95
+
+Licensed under GPL-3.0-or-later for the AVB/RTP/MSDK receiver pipeline.
+Intel Media SDK headers under src/mfx/ are MIT licensed (Copyright Intel Corporation).

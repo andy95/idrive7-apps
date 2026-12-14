@@ -1,0 +1,69 @@
+name: Build plate-guard-daemon (MGU ubuntu:18.04) & Run Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/plate-guard-daemon/src/**'
+      - 'tools/plate-guard-daemon/test/**'
+      - 'tools/plate-guard-daemon/Makefile'
+      - 'apps/plate_guard/**'
+      - 'kit/tools/test_plate_guard.js'
+      - 'kit/tools/test_cam_control.js'
+      - 'kit/tools/import_plates.py'
+      - 'kit/tools/test_import_plates.py'
+      - '.github/workflows/build-mgu.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    if: github.actor != 'github-actions[bot]'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & test plate-guard-daemon in ubuntu:18.04 (glibc 2.27)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src/tools/plate-guard-daemon ubuntu:18.04 bash -lc '
+            set -e
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make zlib1g-dev file
+            make clean
+            make test
+            echo "=== Binary info & ldd ==="
+            file build/plate-guard-daemon
+            ldd build/plate-guard-daemon
+            cp build/plate-guard-daemon prebuilt/plate-guard-daemon
+            chmod 0755 prebuilt/plate-guard-daemon
+            make clean
+          '
+
+      - name: Run JS and Python unit tests + build.py preview
+        run: |
+          node kit/tools/test_plate_guard.js
+          node kit/tools/test_cam_control.js
+          python3 -m unittest kit/tools/test_import_plates.py -v
+          python3 kit/tools/build.py plate_guard --preview-only
+
+      - name: Upload built daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plate-guard-daemon-mgu-x86_64
+          path: tools/plate-guard-daemon/prebuilt/plate-guard-daemon
+
+      - name: Commit prebuilt daemon binary if changed
+        run: |
+          if git diff --quiet tools/plate-guard-daemon/prebuilt/plate-guard-daemon && \
+             [ -z "$(git ls-files --others --exclude-standard tools/plate-guard-daemon/prebuilt/plate-guard-daemon)" ]; then
+            echo "Prebuilt binary unchanged."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tools/plate-guard-daemon/prebuilt/plate-guard-daemon
+          git commit -m "Build plate-guard-daemon (ubuntu 18.04 glibc 2.27) [skip ci]"
+          git push
