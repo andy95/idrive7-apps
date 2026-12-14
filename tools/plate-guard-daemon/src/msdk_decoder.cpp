@@ -164,7 +164,7 @@ struct MsdkDecoder::Impl {
             vaDpy = nullptr;
         }
         if (drmFd >= 0) {
-            close(drmFd);
+            ::close(drmFd);
             drmFd = -1;
         }
     }
