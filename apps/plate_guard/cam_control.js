@@ -515,7 +515,7 @@ CameraController.prototype.tick = function () {
                 self.xvOwned = true;
                 self.xvTries++;
                 var xvApp = (self.xvTries % 2 === 0) ? 'DR_STANDBY' : 'DR_ACTIVE';
-                var xvPersp = (want === 5 || want === 7) ? 7 : want;
+                var xvPersp = (self.mode === 'front_rear' || self.mode === 'all_cams' || want === 5 || want === 7) ? 7 : want;
                 self.stateText = 'REQUESTING_XVIEW3D';
                 self.switchPending = true;
                 self.lastSwitchAt = self.now();
