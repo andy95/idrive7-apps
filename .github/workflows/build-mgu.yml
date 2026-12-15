@@ -33,12 +33,17 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src/tools/plate-guard-daemon ubuntu:18.04 bash -lc '
             set -e
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make zlib1g-dev file
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make file binutils
             make clean
             make test
-            echo "=== Binary info & ldd ==="
+            echo "=== Binary info, ldd & readelf -d ==="
             file build/plate-guard-daemon
             ldd build/plate-guard-daemon
+            readelf -d build/plate-guard-daemon
+            if readelf -d build/plate-guard-daemon | grep -qE "libstdc\+\+\.so|libgcc_s\.so|libz\.so"; then
+              echo "ERROR: Unexpected dynamic library dependency in plate-guard-daemon!"
+              exit 1
+            fi
             cp build/plate-guard-daemon prebuilt/plate-guard-daemon
             chmod 0755 prebuilt/plate-guard-daemon
             make clean

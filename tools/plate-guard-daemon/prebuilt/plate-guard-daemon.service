@@ -3,20 +3,16 @@ Description=Plate Guard AVB camera receiver & diagnostic decoder
 After=ufipc_daemon.service avbstreamhandler.service
 RequiresMountsFor=/var/opt
 StartLimitIntervalSec=120
-StartLimitBurst=5
+StartLimitBurst=10
 
 [Service]
 User=root
-RequiresMountsFor=/var/opt
 RuntimeDirectory=plate-guard
 RuntimeDirectoryMode=0755
 ExecStartPre=/bin/mkdir -p /var/opt/plate-guard/captures
-ExecStart=/var/opt/plate-guard-daemon/current/plate-guard-daemon --socket /run/plate-guard/ctl.sock --capture-dir /var/opt/plate-guard/captures
-Nice=10
-MemoryLimit=160M
-CPUQuota=35%
-LimitCORE=1
-Restart=on-failure
+ExecStart=/bin/sh -c 'tail -n 60 /tmp/plate-guard-boot.log > /tmp/plate-guard-boot.log.tmp 2>/dev/null && mv /tmp/plate-guard-boot.log.tmp /tmp/plate-guard-boot.log || :; touch /tmp/plate-guard-boot.log && chmod 644 /tmp/plate-guard-boot.log; echo "=== START $(date) ===" >> /tmp/plate-guard-boot.log; /var/opt/plate-guard-daemon/current/plate-guard-daemon --socket /run/plate-guard/ctl.sock --capture-dir /var/opt/plate-guard/captures >> /tmp/plate-guard-boot.log 2>&1; rc=$?; echo "EXIT=$rc" >> /tmp/plate-guard-boot.log; chmod 644 /tmp/plate-guard-boot.log; exit $rc'
+StandardOutput=journal
+Restart=always
 RestartSec=5
 TimeoutStopSec=5
 

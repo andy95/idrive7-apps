@@ -1,6 +1,6 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -pthread -Isrc
-LDFLAGS ?= -pthread -ldl -lz
+LDFLAGS ?= -static-libstdc++ -static-libgcc -pthread -ldl
 
 SRCS = src/main.cpp src/rtp_h264.cpp src/h264_meta.cpp src/avb_source.cpp \
        src/msdk_decoder.cpp src/png_writer.cpp src/diag_capture.cpp \

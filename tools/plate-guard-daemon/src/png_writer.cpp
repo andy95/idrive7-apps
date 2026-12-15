@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <vector>
-#include <zlib.h>
 
 namespace pg {
 
@@ -19,14 +18,67 @@ void writeBe32(std::vector<uint8_t> &out, uint32_t v) {
     out.push_back(static_cast<uint8_t>(v & 0xFF));
 }
 
+uint32_t calcCrc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+uint32_t calcAdler32(const uint8_t *data, size_t len) {
+    constexpr uint32_t kMod = 65521u;
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (size_t i = 0; i < len; i++) {
+        s1 += data[i];
+        if (s1 >= kMod) s1 -= kMod;
+        s2 += s1;
+        if (s2 >= kMod) s2 -= kMod;
+    }
+    return (s2 << 16) | s1;
+}
+
+// Wrap raw scanlines in valid RFC1950/1951 uncompressed zlib stream (zero external libz dependency).
+std::vector<uint8_t> wrapZlibStored(const std::vector<uint8_t> &raw) {
+    const size_t total = raw.size();
+    const size_t numBlocks = std::max<size_t>(1, (total + 65534u) / 65535u);
+    std::vector<uint8_t> out;
+    out.reserve(2 + total + numBlocks * 5 + 4);
+    out.push_back(0x78);
+    out.push_back(0x01);
+
+    size_t pos = 0;
+    do {
+        size_t chunk = std::min<size_t>(65535u, total - pos);
+        bool last = (pos + chunk == total);
+        uint16_t len16 = static_cast<uint16_t>(chunk);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        out.push_back(last ? 0x01 : 0x00);
+        out.push_back(static_cast<uint8_t>(len16 & 0xFF));
+        out.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(nlen16 & 0xFF));
+        out.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFF));
+        if (chunk > 0) {
+            out.insert(out.end(), raw.data() + pos, raw.data() + pos + chunk);
+        }
+        pos += chunk;
+    } while (pos < total);
+
+    writeBe32(out, calcAdler32(raw.data(), raw.size()));
+    return out;
+}
+
 void appendChunk(std::vector<uint8_t> &out, const char tag[4], const uint8_t *data, size_t len) {
     writeBe32(out, static_cast<uint32_t>(len));
     size_t tagOff = out.size();
     out.insert(out.end(), tag, tag + 4);
     if (len > 0 && data) out.insert(out.end(), data, data + len);
-    uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, out.data() + tagOff, static_cast<uInt>(4 + len));
-    writeBe32(out, static_cast<uint32_t>(crc));
+    uint32_t crc = calcCrc32(out.data() + tagOff, 4 + len);
+    writeBe32(out, crc);
 }
 
 bool encodePng(const std::string &path,
@@ -35,15 +87,7 @@ bool encodePng(const std::string &path,
                uint8_t colorType,
                const std::vector<uint8_t> &rawScanlines,
                std::string *err) {
-    uLongf compBound = compressBound(static_cast<uLong>(rawScanlines.size()));
-    std::vector<uint8_t> compressed(compBound);
-    int zrc = compress2(compressed.data(), &compBound,
-                        rawScanlines.data(), static_cast<uLong>(rawScanlines.size()), 3);
-    if (zrc != Z_OK) {
-        if (err) *err = "zlib compress2 failed";
-        return false;
-    }
-    compressed.resize(compBound);
+    std::vector<uint8_t> compressed = wrapZlibStored(rawScanlines);
 
     std::vector<uint8_t> png;
     png.reserve(compressed.size() + 128);

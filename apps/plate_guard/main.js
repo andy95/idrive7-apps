@@ -33,6 +33,8 @@ const WARN = '#f59e0b';
 const CRIT = '#ef4444';
 const M_CYAN = '#00a3e0';
 const DAEMON_SOCK = '/run/plate-guard/ctl.sock';
+const BOOT_LOG_FILE = '/tmp/plate-guard-boot.log';
+const DAEMON_BIN_FILE = '/var/opt/plate-guard-daemon/current/plate-guard-daemon';
 
 function drawCrashScreen(cv, t, err, stage) {
     cv.clear('#0d0505');
@@ -123,6 +125,9 @@ function createService(bg) {
         previewH: 0,
         previewSplitRatio: 1.0,
         lastError: '',
+        bootLogLines: [],
+        daemonBinExists: false,
+        daemonSockExists: false,
         icamStatus: {
             state: 'IDLE', ecu: '-', via: 'ICAM2Proxy', perspective: 5,
             icamLink: 'idle', xvLink: 'idle', icamErr: 'init', xvErr: 'init'
@@ -262,8 +267,27 @@ function createService(bg) {
         }
     }
 
+    function refreshBootDiag() {
+        try { state.daemonBinExists = fs.existsSync(DAEMON_BIN_FILE); } catch (e) { state.daemonBinExists = false; }
+        try { state.daemonSockExists = fs.existsSync(DAEMON_SOCK); } catch (e) { state.daemonSockExists = false; }
+        try {
+            if (!fs.existsSync(BOOT_LOG_FILE)) {
+                state.bootLogLines = ['(brak pliku ' + BOOT_LOG_FILE + ')'];
+                return;
+            }
+            const raw = fs.readFileSync(BOOT_LOG_FILE, 'utf8');
+            const lines = raw.split(/\r?\n/)
+                .map((s) => s.replace(/[^\x20-\x7E]/g, '?').trim())
+                .filter(Boolean);
+            state.bootLogLines = lines.length ? lines.slice(-5) : ['(plik logu pusty)'];
+        } catch (e) {
+            state.bootLogLines = ['(blad odczytu logu: ' + String(e && e.message || e).slice(0, 48) + ')'];
+        }
+    }
+
     function connectDaemon() {
-        if (daemonSock || !fs.existsSync(DAEMON_SOCK)) {
+        refreshBootDiag();
+        if (daemonSock || !state.daemonSockExists) {
             state.daemonConnected = false;
             return;
         }
@@ -656,17 +680,29 @@ mgu.run({
                 cv.text(perspSummary.slice(0, 26), rxCard + 16, topY + 216, 22, M_CYAN, { font: 'bold' });
                 cv.text('Tryb: ' + camMode + ' | Dekod: ' + st.decodedFrames, rxCard + 16, topY + 242, 15, t.dim);
 
-                // Diagnostic capture & OCR status box
+                // Diagnostic capture & OCR status box (or daemon boot log when daemon is down)
                 const scanY = topY + 270;
+                const showBootLog = !st.daemonConnected && !isDemo;
                 cv.roundRect(36, scanY, leftW - 40, 170, 8, withAlpha('#ffffff', 0.04));
-                cv.strokeRoundRect(36, scanY, leftW - 40, 170, 8, 1, withAlpha(st.capturing ? CRIT : '#ffffff', st.capturing ? 0.8 : 0.14));
-                cv.text('ZRZUT DIAGNOSTYCZNY KLATEK + OSTATNI OCR', 54, scanY + 30, 17, t.dim, { font: 'bold' });
-                cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zapisane zrzuty: ' + st.capturedCount + '  (Kliknij dolny przycisk / kafelek)'),
-                    54, scanY + 64, 21, st.capturing ? CRIT : GO, { font: 'bold' });
-                cv.text('Folder: ' + st.captureDir, 54, scanY + 94, 16, t.dim);
-                cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 122, 15, st.lastError ? WARN : t.dim);
-                cv.text('Ostatni OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']',
-                    54, scanY + 152, 18, M_CYAN, { font: 'bold' });
+                cv.strokeRoundRect(36, scanY, leftW - 40, 170, 8, 1,
+                    withAlpha(showBootLog ? WARN : (st.capturing ? CRIT : '#ffffff'), (showBootLog || st.capturing) ? 0.8 : 0.14));
+                if (showBootLog) {
+                    cv.text('LOG STARTU DAEMONA (' + BOOT_LOG_FILE + ')', 54, scanY + 28, 16, WARN, { font: 'bold' });
+                    cv.text('binarka: ' + (st.daemonBinExists ? 'TAK' : 'NIE') + '  |  socket: ' + (st.daemonSockExists ? 'TAK' : 'NIE'),
+                        54, scanY + 52, 15, st.daemonBinExists ? M_CYAN : CRIT, { font: 'bold' });
+                    const blines = (st.bootLogLines && st.bootLogLines.length) ? st.bootLogLines.slice(-4) : ['(oczekuje na log...)'];
+                    blines.forEach((ln, idx) => {
+                        cv.text(ln.slice(0, 74), 54, scanY + 78 + idx * 23, 14, idx === blines.length - 1 ? '#ffffff' : t.text);
+                    });
+                } else {
+                    cv.text('ZRZUT DIAGNOSTYCZNY KLATEK + OSTATNI OCR', 54, scanY + 30, 17, t.dim, { font: 'bold' });
+                    cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zapisane zrzuty: ' + st.capturedCount + '  (Kliknij dolny przycisk / kafelek)'),
+                        54, scanY + 64, 21, st.capturing ? CRIT : GO, { font: 'bold' });
+                    cv.text('Folder: ' + st.captureDir, 54, scanY + 94, 16, t.dim);
+                    cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 122, 15, st.lastError ? WARN : t.dim);
+                    cv.text('Ostatni OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']',
+                        54, scanY + 152, 18, M_CYAN, { font: 'bold' });
+                }
 
                 // Right panel: active alert or ready card
                 const rx = 836;
@@ -757,7 +793,15 @@ mgu.run({
                     const msg = st.daemonConnected
                         ? (st.avbUp ? 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...' : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS')
                         : 'DAEMON plate-guard-daemon NIEPOLACZONY';
-                    cv.text(msg, frameX + frameW / 2, frameY + frameH / 2 + 6, 19, WARN, { align: 'center', font: 'bold' });
+                    cv.text(msg, frameX + frameW / 2, frameY + 95, 19, WARN, { align: 'center', font: 'bold' });
+                    if (!st.daemonConnected) {
+                        cv.text('binarka: ' + (st.daemonBinExists ? 'TAK' : 'NIE') + '  |  socket: ' + (st.daemonSockExists ? 'TAK' : 'NIE'),
+                            frameX + frameW / 2, frameY + 130, 16, st.daemonBinExists ? M_CYAN : CRIT, { align: 'center', font: 'bold' });
+                        const blines = (st.bootLogLines && st.bootLogLines.length) ? st.bootLogLines.slice(-4) : [];
+                        blines.forEach((ln, idx) => {
+                            cv.text(ln.slice(0, 82), frameX + 26, frameY + 178 + idx * 28, 15, t.text);
+                        });
+                    }
                 }
 
                 // Bottom action buttons (work via touch & iDrive controller on MGU GPU path; BTN_ACTION works everywhere)

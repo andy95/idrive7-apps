@@ -179,6 +179,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
     std::signal(SIGPIPE, SIG_IGN);
@@ -186,10 +188,15 @@ int main(int argc, char **argv) {
         // non-fatal
     }
 
+    std::fprintf(stderr, "[pg-daemon] starting pid=%d sock=%s cap=%s\n",
+                 static_cast<int>(getpid()), socketPath.c_str(), captureDir.c_str());
+
     pg::IpcServer ipc(socketPath);
     std::string ipcErr;
     if (!ipc.start(&ipcErr)) {
-        std::fprintf(stderr, "plate-guard-daemon: IPC start warning: %s\n", ipcErr.c_str());
+        std::fprintf(stderr, "[pg-daemon] IPC start warning: %s\n", ipcErr.c_str());
+    } else {
+        std::fprintf(stderr, "[pg-daemon] IPC listening: %s\n", socketPath.c_str());
     }
 
     std::mutex qMtx;
@@ -216,11 +223,15 @@ int main(int argc, char **argv) {
             stats.lastError.clear();
         }
     };
+    std::fprintf(stderr, "[pg-daemon] avb init role=%s...\n", streamRole.c_str());
     startAvb();
+    std::fprintf(stderr, "[pg-daemon] avb up=%d err=%s\n", stats.avbUp ? 1 : 0, avbErr.c_str());
 
     pg::MsdkDecoder decoder;
     std::string decErr;
+    std::fprintf(stderr, "[pg-daemon] msdk init...\n");
     stats.msdkUp = decoder.init(&decErr);
+    std::fprintf(stderr, "[pg-daemon] msdk up=%d err=%s\n", stats.msdkUp ? 1 : 0, decErr.c_str());
     if (!stats.msdkUp && stats.lastError.empty()) {
         stats.lastError = decErr;
     }
