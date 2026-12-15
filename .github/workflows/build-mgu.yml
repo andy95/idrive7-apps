@@ -36,10 +36,14 @@ jobs:
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make file binutils
             make clean
             make test
-            echo "=== Binary info, ldd & readelf -d ==="
+            echo "=== Binary info, PT_INTERP & DT_NEEDED ==="
             file build/plate-guard-daemon
-            ldd build/plate-guard-daemon
+            readelf -l build/plate-guard-daemon
             readelf -d build/plate-guard-daemon
+            if ! readelf -l build/plate-guard-daemon | grep -qF "Requesting program interpreter: /lib/ld-linux-x86-64.so.2"; then
+              echo "ERROR: Unexpected PT_INTERP (expected /lib/ld-linux-x86-64.so.2)!"
+              exit 1
+            fi
             if readelf -d build/plate-guard-daemon | grep -qE "libstdc\+\+\.so|libgcc_s\.so|libz\.so"; then
               echo "ERROR: Unexpected dynamic library dependency in plate-guard-daemon!"
               exit 1

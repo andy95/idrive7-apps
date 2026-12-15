@@ -45,7 +45,7 @@
     {
       "id": "plate-guard-daemon",
       "path": "tools/plate-guard-daemon/prebuilt",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "title": "Plate Guard AVB/OCR Daemon",
       "description": "Natywny daemon AVB + Intel MSDK dla Plate Guard: odbior strumienia kamer i zrzuty diagnostyczne.",
       "optional": true,

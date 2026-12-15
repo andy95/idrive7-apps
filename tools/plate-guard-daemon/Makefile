@@ -1,6 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -pthread -Isrc
-LDFLAGS ?= -static-libstdc++ -static-libgcc -pthread -ldl
+LDFLAGS ?= -Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2 -static-libstdc++ -static-libgcc -pthread -ldl
+TEST_LDFLAGS ?= -static-libstdc++ -static-libgcc -pthread -ldl
 
 SRCS = src/main.cpp src/rtp_h264.cpp src/h264_meta.cpp src/avb_source.cpp \
        src/msdk_decoder.cpp src/png_writer.cpp src/diag_capture.cpp \
@@ -17,11 +18,11 @@ build/plate-guard-daemon: $(SRCS)
 
 build/test_daemon: $(TEST_SRCS)
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -o $@ $(TEST_SRCS) $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -o $@ $(TEST_SRCS) $(TEST_LDFLAGS)
 
 test: build/test_daemon build/plate-guard-daemon
 	./build/test_daemon
-	./build/plate-guard-daemon --self-test
+	@if [ -e /lib/ld-linux-x86-64.so.2 ]; then ./build/plate-guard-daemon --self-test; else /lib64/ld-linux-x86-64.so.2 ./build/plate-guard-daemon --self-test; fi
 
 clean:
 	rm -rf build
