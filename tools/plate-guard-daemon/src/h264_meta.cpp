@@ -254,17 +254,26 @@ AuMeta parseAccessUnitMeta(const uint8_t *annexB, size_t len) {
                     if (meta.seiType < 0) meta.seiType = pType;
 
                     // user_data_unregistered (type 5): 16-byte UUID + payload.
-                    // BMW ICAM payloads carry perspective / application tags after UUID.
+                    // BMW G30 ICAM SEI payload after UUID starts with:
+                    //   [0]=0x13 (tag/ver), [1]=app (0x33=51 DR_ACTIVE), [2]=mode (0x32=50 MODE_MOSAIK), [3]=perspective
                     if (pType == 5 && pSize >= 18) {
                         const uint8_t *pay = rbsp.data() + p + 16;
                         int payLen = pSize - 16;
-                        if (payLen >= 2) {
-                            // Heuristic capture of short app/perspective tags if present;
-                            // raw seiHex is always logged in diagnostics for exact verification on G30.
+                        if (payLen >= 4 && (pay[0] == 0x13 || pay[0] == 0x14) &&
+                            (pay[1] == 50 || pay[1] == 51 || pay[1] == 52 || pay[1] == 0)) {
+                            meta.inferredApp = pay[1];
+                            meta.inferredMode = pay[2];
+                            meta.inferredPersp = pay[3];
+                        } else if (payLen >= 3 && (pay[0] == 50 || pay[0] == 51 || pay[0] == 52) &&
+                                   (pay[1] == 50 || pay[1] == 0 || pay[1] == 1)) {
+                            meta.inferredApp = pay[0];
+                            meta.inferredMode = pay[1];
+                            meta.inferredPersp = pay[2];
+                        } else if (payLen >= 2) {
                             if (pay[0] == 50 || pay[0] == 51 || pay[0] == 52 || pay[0] == 0) {
                                 meta.inferredApp = pay[0];
                                 meta.inferredPersp = pay[1];
-                            } else if (payLen >= 3 && (pay[1] == 50 || pay[1] == 51)) {
+                            } else if (payLen >= 3 && (pay[1] == 50 || pay[1] == 51 || pay[1] == 52)) {
                                 meta.inferredApp = pay[1];
                                 meta.inferredPersp = pay[2];
                             }

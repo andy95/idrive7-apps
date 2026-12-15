@@ -24,6 +24,7 @@ struct AuMeta {
     int seiType = -1;
     std::string seiHex;       // raw SEI RBSP hex (up to 64 bytes) for diagnostics
     int inferredApp = -1;     // if BMW ICAM metadata SEI is present
+    int inferredMode = -1;    // mode tag if detected in SEI (e.g. 50 = MODE_MOSAIK)
     int inferredPersp = -1;   // perspective tag if detected in SEI
 };
 

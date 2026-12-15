@@ -20,6 +20,7 @@ void ensureParentDir(const std::string &path) {
         if (dir[i] == '/' && cur.size() > 1) mkdir(cur.c_str(), 0755);
     }
     mkdir(dir.c_str(), 0755);
+    chmod(dir.c_str(), 0755);
 }
 
 std::string cleanCommentToken(const std::string &s) {
@@ -158,6 +159,7 @@ bool writeYPreviewPgm(const std::string &path,
         if (err) *err = "preview rename failed";
         return false;
     }
+    chmod(path.c_str(), 0644);
     return true;
 }
 

@@ -88,10 +88,14 @@ struct RuntimeStats {
     uint32_t decH = 0;
     double fps = 0.0;
     int lastApp = -1;
+    int lastMode = -1;
     int lastPersp = -1;
     std::string lastSeiHex;
     std::map<int, uint64_t> perspCounts;
     uint64_t decodedFrames = 0;
+    uint64_t frontFrames = 0;
+    uint64_t rearFrames = 0;
+    uint64_t otherCamFrames = 0;
     uint64_t decodeErrors = 0;
     std::string lastError;
     std::string cameraMode = "front_rear";
@@ -120,12 +124,16 @@ std::string buildStatusJson(const RuntimeStats &st,
         << ",\"spsHeight\":" << st.spsH
         << ",\"fps\":" << st.fps
         << ",\"lastApp\":" << st.lastApp
+        << ",\"lastMode\":" << st.lastMode
         << ",\"lastPersp\":" << st.lastPersp
         << ",\"lastSeiHex\":\"" << jsonEscape(st.lastSeiHex) << "\""
         << ",\"packets\":" << rtp.packets
         << ",\"gaps\":" << rtp.gaps
         << ",\"accessUnits\":" << rtp.accessUnits
         << ",\"decodedFrames\":" << st.decodedFrames
+        << ",\"frontFrames\":" << st.frontFrames
+        << ",\"rearFrames\":" << st.rearFrames
+        << ",\"otherCamFrames\":" << st.otherCamFrames
         << ",\"decodeErrors\":" << st.decodeErrors
         << ",\"capturing\":" << (diag.active() ? "true" : "false")
         << ",\"captureRemaining\":" << diag.remaining()
@@ -295,6 +303,7 @@ int main(int argc, char **argv) {
                 if (meta.hasSei) {
                     if (!meta.seiHex.empty()) stats.lastSeiHex = meta.seiHex;
                     if (meta.inferredApp >= 0) stats.lastApp = meta.inferredApp;
+                    if (meta.inferredMode >= 0) stats.lastMode = meta.inferredMode;
                     if (meta.inferredPersp >= 0) {
                         stats.lastPersp = meta.inferredPersp;
                         stats.perspCounts[meta.inferredPersp]++;
@@ -315,6 +324,13 @@ int main(int argc, char **argv) {
                     std::string err;
                     bool ok = decoder.decodeAccessUnit(au.annexB.data(), au.annexB.size(), [&](const pg::DecodedFrame &df) {
                         stats.decodedFrames++;
+                        if (stats.lastPersp == 1 || stats.lastPersp == 5) {
+                            stats.frontFrames++;
+                        } else if (stats.lastPersp == 2 || stats.lastPersp == 6) {
+                            stats.rearFrames++;
+                        } else {
+                            stats.otherCamFrames++;
+                        }
                         stats.decW = df.width;
                         stats.decH = df.height;
                         if (diag.active()) {
@@ -343,6 +359,9 @@ int main(int argc, char **argv) {
                                 stats.previewSplitRatio = splitRatio;
                                 stats.snapshotPending = false;
                                 lastPreviewExport = pNow;
+                            } else if (!pErr.empty()) {
+                                stats.lastError = pErr;
+                                std::fprintf(stderr, "[pg-daemon] preview write failed: %s\n", pErr.c_str());
                             }
                         }
                     }, &err);

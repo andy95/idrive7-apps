@@ -110,12 +110,16 @@ function createService(bg) {
         spsHeight: 0,
         streamFps: 0,
         lastApp: -1,
+        lastMode: -1,
         lastPersp: -1,
         lastSeiHex: '',
         perspCounts: {},
         packets: 0,
         gaps: 0,
         decodedFrames: 0,
+        frontFrames: 0,
+        rearFrames: 0,
+        otherCamFrames: 0,
         capturing: false,
         capturedCount: 0,
         captureDir: '/var/opt/plate-guard/captures',
@@ -124,6 +128,7 @@ function createService(bg) {
         previewW: 0,
         previewH: 0,
         previewSplitRatio: 1.0,
+        previewReadErr: '',
         lastError: '',
         bootLogLines: [],
         daemonBinExists: false,
@@ -287,7 +292,10 @@ function createService(bg) {
 
     function connectDaemon() {
         refreshBootDiag();
-        if (daemonSock || !state.daemonSockExists) {
+        if (daemonSock && !daemonSock.destroyed) {
+            return;
+        }
+        if (!state.daemonSockExists) {
             state.daemonConnected = false;
             return;
         }
@@ -314,6 +322,7 @@ function createService(bg) {
                     try {
                         const msg = JSON.parse(line);
                         if (msg.type === 'status') {
+                            state.daemonConnected = true;
                             state.avbUp = !!msg.avbUp;
                             state.msdkUp = !!msg.msdkUp;
                             state.cameraState = msg.cameraState || state.cameraState;
@@ -323,12 +332,16 @@ function createService(bg) {
                             state.spsHeight = Number(msg.spsHeight) || 0;
                             state.streamFps = Number(msg.fps) || 0;
                             state.lastApp = msg.lastApp != null ? msg.lastApp : -1;
+                            state.lastMode = msg.lastMode != null ? msg.lastMode : -1;
                             state.lastPersp = msg.lastPersp != null ? msg.lastPersp : -1;
                             state.lastSeiHex = msg.lastSeiHex || '';
                             state.perspCounts = msg.perspCounts || {};
                             state.packets = Number(msg.packets) || 0;
                             state.gaps = Number(msg.gaps) || 0;
                             state.decodedFrames = Number(msg.decodedFrames) || 0;
+                            state.frontFrames = Number(msg.frontFrames) || 0;
+                            state.rearFrames = Number(msg.rearFrames) || 0;
+                            state.otherCamFrames = Number(msg.otherCamFrames) || 0;
                             state.capturing = !!msg.capturing;
                             state.capturedCount = Number(msg.capturedCount) || 0;
                             if (msg.captureDir) state.captureDir = msg.captureDir;
@@ -395,6 +408,7 @@ function createService(bg) {
         state,
         camCtrl,
         loadDatabase,
+        connectDaemon,
         processOcrReading,
         startDaemonsLater,
         requestCapture(count) {
@@ -503,6 +517,36 @@ mgu.run({
                 };
             }
 
+            function readLivePreviewFile() {
+                const st = svc.state;
+                if (!st.previewPath) {
+                    st.previewReadErr = 'Brak sciezki previewPath';
+                    return false;
+                }
+                try {
+                    if (!fs.existsSync(st.previewPath)) {
+                        st.previewReadErr = 'Brak pliku ' + st.previewPath;
+                        return false;
+                    }
+                    const buf = fs.readFileSync(st.previewPath);
+                    const parsed = parsePgmBuffer(buf);
+                    if (!parsed) {
+                        st.previewReadErr = 'Nieprawidlowy format PGM (' + buf.length + ' B)';
+                        return false;
+                    }
+                    const seq = (parsed.meta && parsed.meta.seq) || st.previewSeq || 1;
+                    if (snapshotWaitSeq >= 0 && seq > snapshotWaitSeq) {
+                        snapshotWaitSeq = -1;
+                    }
+                    st.previewReadErr = '';
+                    ensurePreviewLayer(parsed, false, seq);
+                    return true;
+                } catch (e) {
+                    st.previewReadErr = 'Blad odczytu PGM: ' + String(e && e.message || e).slice(0, 64);
+                    return false;
+                }
+            }
+
             function refreshPreviewIfNeeded(isDemo) {
                 if (activeTab !== 1) {
                     if (svc.state.daemonConnected) svc.setPreviewEnabled(false, 900);
@@ -510,26 +554,15 @@ mgu.run({
                 }
                 const st = svc.state;
                 const now = Date.now();
-                if (st.daemonConnected) {
-                    svc.setPreviewEnabled(!previewPaused, 900);
+                const explicitDemo = settings.get('demo') === 'on';
+                if (st.daemonConnected || (!explicitDemo && !isDemo)) {
+                    if (st.daemonConnected) svc.setPreviewEnabled(!previewPaused, 900);
                     const wantSnapshot = snapshotWaitSeq >= 0 && st.previewSeq > snapshotWaitSeq;
                     const wantLive = !previewPaused && (now - lastDaemonPreviewAttemptAt > 650) &&
                         (!previewData || previewData.isDemo || st.previewSeq !== previewData.seq);
-                    if (wantSnapshot || wantLive || (!previewData && now - lastDaemonPreviewAttemptAt > 1000)) {
+                    if (wantSnapshot || wantLive || (!previewData && now - lastDaemonPreviewAttemptAt > 900)) {
                         lastDaemonPreviewAttemptAt = now;
-                        try {
-                            if (st.previewPath && fs.existsSync(st.previewPath)) {
-                                const buf = fs.readFileSync(st.previewPath);
-                                const parsed = parsePgmBuffer(buf);
-                                if (parsed) {
-                                    const seq = (parsed.meta && parsed.meta.seq) || st.previewSeq || 1;
-                                    if (snapshotWaitSeq >= 0 && seq > snapshotWaitSeq) {
-                                        snapshotWaitSeq = -1;
-                                    }
-                                    ensurePreviewLayer(parsed, false, seq);
-                                }
-                            }
-                        } catch (ignore) { /* transient rename race is harmless */ }
+                        readLivePreviewFile();
                     }
                     return;
                 }
@@ -541,6 +574,7 @@ mgu.run({
                         demoPreviewStep++;
                         const camMode = settings.get('cameraMode') || 'front_rear';
                         const demoPgm = buildDemoPreview(camMode, demoPreviewStep);
+                        st.previewReadErr = '';
                         ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
                     }
                 }
@@ -555,17 +589,27 @@ mgu.run({
             }
 
             function triggerPreviewSnapshot() {
-                if (svc.state.daemonConnected) {
-                    const curSeq = previewData && !previewData.isDemo ? previewData.seq : 0;
-                    snapshotWaitSeq = Math.max(svc.state.previewSeq || 0, curSeq);
-                    svc.requestSnapshot();
-                } else {
+                const st = svc.state;
+                if (settings.get('demo') === 'on') {
                     demoPreviewStep++;
                     lastDemoPreviewAt = Date.now();
                     const camMode = settings.get('cameraMode') || 'front_rear';
                     const demoPgm = buildDemoPreview(camMode, demoPreviewStep);
+                    st.previewReadErr = '';
                     ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                    return;
                 }
+                if (!st.daemonConnected && st.daemonSockExists) {
+                    svc.connectDaemon();
+                }
+                if (st.daemonConnected) {
+                    const curSeq = previewData && !previewData.isDemo ? previewData.seq : 0;
+                    snapshotWaitSeq = Math.max(st.previewSeq || 0, curSeq);
+                    svc.requestSnapshot();
+                    readLivePreviewFile();
+                    return;
+                }
+                readLivePreviewFile();
             }
 
             function cycleCameraMode() {
@@ -678,7 +722,7 @@ mgu.run({
                 cv.strokeRoundRect(rxCard, topY + 148, cardW, 108, 8, 1.5, withAlpha(M_CYAN, 0.6));
                 cv.text('TAGI SEI / PERSPEKTYWY', rxCard + 16, topY + 178, 17, t.dim, { font: 'bold' });
                 cv.text(perspSummary.slice(0, 26), rxCard + 16, topY + 216, 22, M_CYAN, { font: 'bold' });
-                cv.text('Tryb: ' + camMode + ' | Dekod: ' + st.decodedFrames, rxCard + 16, topY + 242, 15, t.dim);
+                cv.text('Tryb: ' + camMode + ' | Dekod: ' + st.decodedFrames + ' (P:' + st.frontFrames + ' T:' + st.rearFrames + ')', rxCard + 16, topY + 242, 15, t.dim);
 
                 // Diagnostic capture & OCR status box (or daemon boot log when daemon is down)
                 const scanY = topY + 270;
@@ -791,9 +835,12 @@ mgu.run({
                     cv.fillRect(midX - 1, drawY + previewData.dstH, 2, 6, WARN);
                 } else {
                     const msg = st.daemonConnected
-                        ? (st.avbUp ? 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...' : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS')
+                        ? (st.avbUp ? (st.previewReadErr || 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...') : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS')
                         : 'DAEMON plate-guard-daemon NIEPOLACZONY';
-                    cv.text(msg, frameX + frameW / 2, frameY + 95, 19, WARN, { align: 'center', font: 'bold' });
+                    cv.text(msg.slice(0, 72), frameX + frameW / 2, frameY + 95, 18, WARN, { align: 'center', font: 'bold' });
+                    if (st.daemonConnected && st.previewReadErr) {
+                        cv.text('Sciezka: ' + (st.previewPath || '-'), frameX + frameW / 2, frameY + 132, 15, t.dim, { align: 'center' });
+                    }
                     if (!st.daemonConnected) {
                         cv.text('binarka: ' + (st.daemonBinExists ? 'TAK' : 'NIE') + '  |  socket: ' + (st.daemonSockExists ? 'TAK' : 'NIE'),
                             frameX + frameW / 2, frameY + 130, 16, st.daemonBinExists ? M_CYAN : CRIT, { align: 'center', font: 'bold' });
@@ -847,8 +894,8 @@ mgu.run({
                 const icamCol = st.icamStatus.icamLink === 'ok' ? GO : WARN;
                 const xvCol = st.icamStatus.xvLink === 'ok' ? GO : WARN;
                 cv.roundRect(rx + 20, topY + 128, rw - 40, 122, 8, withAlpha('#ffffff', 0.04));
-                cv.text('AVB: ' + avbState + ' (pkt ' + st.packets + ') | MSDK: ' + msdkState + ' (' + st.decodedFrames + ' kl.)',
-                    rx + 36, topY + 153, 15, st.daemonConnected ? (st.avbUp && st.msdkUp ? GO : WARN) : avbCol, { font: 'bold' });
+                cv.text('AVB: ' + avbState + ' (pkt ' + st.packets + ') | MSDK: ' + msdkState + ' (' + st.decodedFrames + ' | P:' + st.frontFrames + ' T:' + st.rearFrames + ')',
+                    rx + 36, topY + 153, 14, st.daemonConnected ? (st.avbUp && st.msdkUp ? GO : WARN) : avbCol, { font: 'bold' });
                 cv.text('ECU: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', p' + st.icamStatus.perspective + ', ' + Math.round(speed) + ' km/h)',
                     rx + 36, topY + 178, 14, t.text);
                 cv.text('ICAM2Proxy: ' + String(st.icamStatus.icamErr || st.icamStatus.icamLink || '-').slice(0, 44),
@@ -866,9 +913,9 @@ mgu.run({
                 const seiHex = (pMeta && pMeta.sei) || st.lastSeiHex || '';
 
                 cv.roundRect(rx + 20, topY + 258, rw - 40, 94, 8, withAlpha('#ffffff', 0.04));
-                cv.text('SEI app=' + seiApp + ' persp=' + seiPersp + '  |  Liczniki: ' + perspMapStr.slice(0, 28), rx + 36, topY + 283, 15, M_CYAN, { font: 'bold' });
-                cv.text('SEI hex (1/2): ' + (seiHex ? seiHex.slice(0, 42) : '--'), rx + 36, topY + 311, 14, t.text);
-                cv.text('SEI hex (2/2): ' + (seiHex.length > 42 ? seiHex.slice(42, 84) : (st.lastError ? st.lastError.slice(0, 42) : '--')), rx + 36, topY + 337, 14, st.lastError && !seiHex ? WARN : t.dim);
+                cv.text('SEI app=' + seiApp + ' m=' + (st.lastMode != null ? st.lastMode : -1) + ' persp=' + seiPersp + ' | ' + perspMapStr.slice(0, 22), rx + 36, topY + 283, 15, M_CYAN, { font: 'bold' });
+                cv.text('SEI(1/2): ' + (seiHex ? seiHex.slice(0, 44) : '--'), rx + 36, topY + 311, 14, t.text);
+                cv.text('SEI(2/2): ' + (seiHex.length > 44 ? seiHex.slice(44, 88) : (st.lastError ? st.lastError.slice(0, 44) : '--')), rx + 36, topY + 337, 14, st.lastError && !seiHex ? WARN : t.dim);
 
                 // Card 4: Auto analysis of front_rear layout
                 const splitRatio = (pMeta && pMeta.splitRatio) || st.previewSplitRatio || 1.0;
@@ -976,7 +1023,10 @@ mgu.run({
                     const t = ctx.theme();
                     const cv = ctx.canvas(W, H).clear(t.bg);
                     const d = car.data();
-                    const isDemo = settings.get('demo') === 'on' || (settings.get('demo') === 'auto' && d.demo && !car.carPresent());
+                    const hasRealContext = svc.state.daemonConnected || svc.state.daemonBinExists || svc.state.daemonSockExists ||
+                        svc.state.icamStatus.icamLink === 'ok' || svc.state.icamStatus.xvLink === 'ok';
+                    const isDemo = settings.get('demo') === 'on' ||
+                        (settings.get('demo') === 'auto' && d.demo && !car.carPresent() && !hasRealContext);
                     const speed = G.isNum(d.speed) ? d.speed : (isDemo ? 54 : 0);
 
                     if (isDemo && !svc.state.daemonConnected && Date.now() - lastDemoTick > 4500) {

@@ -73,6 +73,29 @@ void testRtpAndSei() {
     std::printf("  testRtpAndSei: OK (app=%d persp=%d sei=%s)\n", meta.inferredApp, meta.inferredPersp, meta.seiHex.c_str());
 }
 
+void testG30IcamSei() {
+    // Real SEI captured from user's BMW G30 (05 25 b62c66633562426cf8625f145434f538 13 33 32 <persp> ...)
+    auto makeG30Au = [](uint8_t persp) {
+        std::vector<uint8_t> au = {
+            0x00, 0x00, 0x00, 0x01,
+            0x06, 0x05, 0x25,
+            0xb6, 0x2c, 0x66, 0x63, 0x35, 0x62, 0x42, 0x6c,
+            0xf8, 0x62, 0x5f, 0x14, 0x54, 0x34, 0xf5, 0x38,
+            0x13, 0x33, 0x32, persp
+        };
+        for (int i = 4; i < 21; i++) au.push_back(static_cast<uint8_t>(i));
+        au.push_back(0x80);
+        return au;
+    };
+    auto auF = makeG30Au(5);
+    auto mf = pg::parseAccessUnitMeta(auF.data(), auF.size());
+    assert(mf.hasSei && mf.inferredApp == 51 && mf.inferredMode == 50 && mf.inferredPersp == 5);
+    auto auR = makeG30Au(6);
+    auto mr = pg::parseAccessUnitMeta(auR.data(), auR.size());
+    assert(mr.hasSei && mr.inferredApp == 51 && mr.inferredMode == 50 && mr.inferredPersp == 6);
+    std::printf("  testG30IcamSei: OK (app=51 mode=50 front=5 rear=6)\n");
+}
+
 void testDiagCaptureAndPng() {
     const uint32_t w = 64, h = 32;
     std::vector<uint8_t> y(w * h, 128);
@@ -127,6 +150,7 @@ void testPreviewPgm() {
 int main() {
     testSps1280x480();
     testRtpAndSei();
+    testG30IcamSei();
     testDiagCaptureAndPng();
     testPreviewPgm();
     std::printf("All plate-guard-daemon C++ unit tests passed.\n");
