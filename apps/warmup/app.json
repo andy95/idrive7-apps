@@ -5,6 +5,10 @@
   "version": "1.7.3",
   "vendor": "custom",
   "loggingId": "OA9A",
+  "requires": {
+    "idrive7-renderd": "2.1.7",
+    "mgu-inputgate": "1.0.0"
+  },
   "iconGlyph": "temp",
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -70,9 +74,18 @@
       "type": "choice",
       "default": "auto",
       "options": [
-        ["auto", "Auto (from the car)"],
-        ["diesel", "Diesel"],
-        ["petrol", "Petrol"]
+        [
+          "auto",
+          "Auto (from the car)"
+        ],
+        [
+          "diesel",
+          "Diesel"
+        ],
+        [
+          "petrol",
+          "Petrol"
+        ]
       ]
     },
     {
@@ -81,7 +94,9 @@
       "type": "number",
       "unit": "rpm",
       "default": 0,
-      "labels": {"0": "Auto"},
+      "labels": {
+        "0": "Auto"
+      },
       "reset": 1,
       "steps": [
         0,
@@ -101,7 +116,9 @@
       "type": "number",
       "unit": "rpm",
       "default": 0,
-      "labels": {"0": "Auto"},
+      "labels": {
+        "0": "Auto"
+      },
       "reset": 1,
       "steps": [
         0,
@@ -169,10 +186,38 @@
         ]
       ]
     },
-    {"key": "layout", "label": "Screen layout", "type": "choice", "default": "full",
-     "options": [["full", "Full screen"], ["standard", "Standard"]]},
-    {"key": "renderer", "label": "Renderer", "type": "choice", "default": "auto",
-     "options": [["auto", "GPU 60 fps (default)"], ["software", "Software"]]},
+    {
+      "key": "layout",
+      "label": "Screen layout",
+      "type": "choice",
+      "default": "full",
+      "options": [
+        [
+          "full",
+          "Full screen"
+        ],
+        [
+          "standard",
+          "Standard"
+        ]
+      ]
+    },
+    {
+      "key": "renderer",
+      "label": "Renderer",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        [
+          "auto",
+          "GPU 60 fps (default)"
+        ],
+        [
+          "software",
+          "Software"
+        ]
+      ]
+    },
     {
       "key": "demo",
       "label": "Demo data",

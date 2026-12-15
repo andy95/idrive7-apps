@@ -5,6 +5,10 @@
   "version": "1.0.8",
   "vendor": "custom",
   "loggingId": "OA9D",
+  "requires": {
+    "idrive7-renderd": "2.1.7",
+    "mgu-inputgate": "1.0.0"
+  },
   "iconGlyph": "gauge",
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
@@ -232,7 +236,9 @@
         8,
         12
       ],
-      "when": {"advanced": true}
+      "when": {
+        "advanced": true
+      }
     },
     {
       "key": "trips",
@@ -302,7 +308,12 @@
       "type": "bool",
       "default": false
     },
-    {"key": "advanced", "label": "Advanced settings", "type": "bool", "default": false},
+    {
+      "key": "advanced",
+      "label": "Advanced settings",
+      "type": "bool",
+      "default": false
+    },
     {
       "key": "theme",
       "label": "Colour theme",

@@ -5,6 +5,10 @@
   "version": "0.9.1",
   "vendor": "custom",
   "loggingId": "OAA0",
+  "requires": {
+    "idrive7-renderd": "2.1.7",
+    "mgu-inputgate": "1.0.0"
+  },
   "iconGlyph": "sliders",
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {

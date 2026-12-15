@@ -5,6 +5,10 @@
   "version": "1.5.5",
   "vendor": "custom",
   "loggingId": "OAA2",
+  "requires": {
+    "idrive7-renderd": "2.1.7",
+    "mgu-inputgate": "1.0.0"
+  },
   "iconGlyph": "8HP",
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
@@ -128,8 +132,20 @@
       "label": "Temperature unit",
       "type": "choice",
       "default": "c",
-      "options": [["c", "Celsius"], ["f", "Fahrenheit"]],
-      "aliases": {"C": "c", "F": "f"}
+      "options": [
+        [
+          "c",
+          "Celsius"
+        ],
+        [
+          "f",
+          "Fahrenheit"
+        ]
+      ],
+      "aliases": {
+        "C": "c",
+        "F": "f"
+      }
     },
     {
       "key": "theme",
@@ -193,7 +209,20 @@
       "type": "choice",
       "default": "auto",
       "reset": 2,
-      "options": [["auto", "Auto"], ["on", "Always"], ["off", "Never"]]
+      "options": [
+        [
+          "auto",
+          "Auto"
+        ],
+        [
+          "on",
+          "Always"
+        ],
+        [
+          "off",
+          "Never"
+        ]
+      ]
     }
   ],
   "config": {

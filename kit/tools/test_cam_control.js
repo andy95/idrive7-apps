@@ -85,8 +85,44 @@ ctrl.start().then(function () {
     // On stop, XView3D restores OFF
     assert.strictEqual(calls[calls.length - 1][0], 'xv');
     assert.strictEqual(calls[calls.length - 1][1], 0);
-    if (typeof print === 'function') print('test_cam_control.js: ALL PASSED');
-    else console.log('test_cam_control.js: ALL PASSED');
+
+    // 3. Fallback to native signalsProxy when oap-sdk fails + diagnostic errors reported
+    var nativeCalls = [];
+    var ctrlNative = new cc.CameraController({
+        someipBuilders: {
+            buildAndInitTypedProxy: function () { return Promise.reject(new Error('sdk unavailable')); }
+        },
+        signalsProxy: function (iface) {
+            if (iface.indexOf('XView3D') >= 0) {
+                return Promise.resolve({
+                    getValue: function (prop) {
+                        nativeCalls.push(['getValue', prop]);
+                        return Promise.resolve({ application: 'OFF', mode: 'FIXED_CAMERA', perspective: 0 });
+                    },
+                    callMethod: function (m, a) {
+                        nativeCalls.push(['callMethod', m, a.xView3DState.perspective]);
+                        return Promise.resolve();
+                    }
+                });
+            }
+            return Promise.reject(new Error('waitUntilAvailable(ICAM2Proxy) timed out'));
+        },
+        cameraMode: 'front_only',
+        setTimer: function () { return { id: 2 }; },
+        clearTimer: function () {}
+    });
+    return ctrlNative.start().then(function () {
+        var st = ctrlNative.status();
+        assert.strictEqual(st.icamLink, 'err');
+        assert(st.icamErr.indexOf('sdk:') >= 0 && st.icamErr.indexOf('not offered') >= 0);
+        assert.strictEqual(st.xvLink, 'ok');
+        assert(st.xvErr.indexOf('ok (native') === 0);
+        assert.strictEqual(st.state, 'REQUESTING_XVIEW3D');
+        assert.strictEqual(nativeCalls[0][0], 'getValue');
+        assert.strictEqual(nativeCalls[1][1], 'changePerspective');
+        if (typeof print === 'function') print('test_cam_control.js: ALL PASSED');
+        else console.log('test_cam_control.js: ALL PASSED');
+    });
 }).catch(function (e) {
     if (typeof print === 'function') print('FAIL: ' + (e && e.stack || e));
     else console.error(e);

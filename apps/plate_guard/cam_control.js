@@ -2,12 +2,12 @@
 /**
  * Polite ICAM2Proxy + XView3D camera controller for BMW iDrive 7 (MGU).
  *
- * - Delays initial connection until UI & TASU IPC settle.
- * - Reads current ECU state before every request.
- * - Immediately yields (releases/pauses) whenever factory parking, reversing,
- *   wide-view, 360 surround, or crash recording views are active.
- * - Falls back to XView3D.changePerspective (DR_ACTIVE/MOSAIK/7) if ICAM2Proxy
- *   leaves the ECU at OFF after repeated tries.
+ * - Connects sequentially in separate event-loop ticks (avoiding native someip futex deadlocks).
+ * - Tries oap-sdk someipBuilders first and falls back to native signals.proxy (someip.buildProxy).
+ * - Automatically retries missing services if camera ECUs finish booting after the app starts.
+ * - Immediately yields whenever factory parking, reversing, wide-view, 360 surround,
+ *   or crash recording views are active.
+ * - Reports separate connection status and error reason for ICAM2Proxy and XView3D.
  *
  * Compatible with Node 8 (MGU) and JavaScriptCore (unit tests).
  */
@@ -66,10 +66,33 @@ function wireVal(v, map) {
     return /^\d+$/.test(String(v)) ? Number(v) : map[v];
 }
 
+function shortErr(e) {
+    var msg = String(e && e.message ? e.message : (e || 'error'));
+    if (/waitUntilAvailable\(.*timed out/i.test(msg)) return 'not offered (timeout)';
+    if (/no SOME\/IP config/i.test(msg)) return 'no SOME/IP config';
+    return msg.replace(/\s+/g, ' ').slice(0, 72);
+}
+
+function nextTickPromise(fn) {
+    return new Promise(function (resolve, reject) {
+        var run = function () {
+            try {
+                Promise.resolve(fn()).then(resolve, reject);
+            } catch (err) {
+                reject(err);
+            }
+        };
+        if (typeof setImmediate === 'function') setImmediate(run);
+        else setTimeout(run, 0);
+    });
+}
+
 function CameraController(opts) {
     opts = opts || {};
     this.log = opts.log || function () {};
     this.someipBuilders = opts.someipBuilders || null;
+    this.signalsProxy = typeof opts.signalsProxy === 'function' ? opts.signalsProxy : null;
+    this.sdkError = opts.sdkError || '';
     this.setTimer = opts.setTimer || function (fn, ms) { return setTimeout(fn, ms); };
     this.clearTimer = opts.clearTimer || function (t) { clearTimeout(t); };
     this.now = opts.now || function () { return Date.now(); };
@@ -77,10 +100,12 @@ function CameraController(opts) {
 
     this.mode = opts.cameraMode || 'front_rear';
     this.enabled = opts.enabled !== false;
-    this.px = { icam: null, xv: null };
-    this.link = { icam: 'idle', xv: 'idle' };
+    this.px = { icam: null, xv: null, cam: null };
+    this.link = { icam: 'idle', xv: 'idle', cam: 'idle' };
+    this.linkErr = { icam: 'init', xv: 'init', cam: 'init' };
     this.cookie = null;
     this.icamTries = 0;
+    this.xvTries = 0;
     this.useXv = false;
     this.xvOwned = false;
     this.xvPrev = null;
@@ -89,6 +114,8 @@ function CameraController(opts) {
     this.pollTimer = null;
     this.stopped = false;
     this.busy = false;
+    this.connecting = false;
+    this.lastConnectAt = 0;
     this.useWireNumbers = false;
 }
 
@@ -100,6 +127,7 @@ CameraController.prototype.setMode = function (mode) {
     if (this.mode === mode) return;
     this.mode = mode;
     this.icamTries = 0;
+    this.xvTries = 0;
     if (this.enabled && !this.stopped) this.tick();
 };
 
@@ -122,7 +150,9 @@ CameraController.prototype.status = function () {
         perspective: this.wantPerspective(),
         via: this.useXv ? 'XView3D' : 'ICAM2Proxy',
         icamLink: this.link.icam,
-        xvLink: this.link.xv
+        xvLink: this.link.xv,
+        icamErr: this.linkErr.icam,
+        xvErr: this.linkErr.xv
     };
 };
 
@@ -130,58 +160,148 @@ CameraController.prototype._notify = function () {
     try { this.onChange(this.status()); } catch (e) { /* ignore */ }
 };
 
-CameraController.prototype._connectProxy = function (key, iface) {
+CameraController.prototype._connectOne = function (key, iface) {
     var self = this;
-    if (!self.someipBuilders || !self.someipBuilders.buildAndInitTypedProxy) {
+    if (self.px[key]) return Promise.resolve(self.px[key]);
+
+    var hasSdk = !!(self.someipBuilders && typeof self.someipBuilders.buildAndInitTypedProxy === 'function');
+    var hasNative = !!self.signalsProxy;
+
+    if (!hasSdk && !hasNative) {
         self.link[key] = 'no_sdk';
+        self.linkErr[key] = self.sdkError ? ('no_sdk: ' + self.sdkError) : 'no_sdk (oap-sdk/someip unavailable)';
+        self._notify();
         return Promise.resolve(null);
     }
+
     self.link[key] = 'connecting';
-    return Promise.resolve().then(function () {
-        return self.someipBuilders.buildAndInitTypedProxy(iface, '1', 10000);
-    }).then(function (p) {
-        self.px[key] = p;
-        self.link[key] = 'ok';
-        self.log('cam_control: connected ' + iface);
-        self._notify();
-        return p;
-    }, function (e) {
+    self.linkErr[key] = 'connecting...';
+
+    var trySdk = function () {
+        return nextTickPromise(function () {
+            return self.someipBuilders.buildAndInitTypedProxy(iface, '1', 10000);
+        }).then(function (p) {
+            self.px[key] = p;
+            self.link[key] = 'ok';
+            self.linkErr[key] = 'ok (sdk)';
+            self.log('cam_control: connected ' + iface + ' via oap-sdk');
+            self._notify();
+            return p;
+        });
+    };
+
+    var tryNative = function (sdkErrMsg) {
+        return nextTickPromise(function () {
+            return self.signalsProxy(iface, '1');
+        }).then(function (p) {
+            if (!p) throw new Error('native proxy returned null');
+            self.px[key] = p;
+            self.link[key] = 'ok';
+            self.linkErr[key] = sdkErrMsg ? ('ok (native; sdk=' + sdkErrMsg + ')') : 'ok (native)';
+            self.log('cam_control: connected ' + iface + ' via native someip');
+            self._notify();
+            return p;
+        });
+    };
+
+    if (hasSdk) {
+        return trySdk().catch(function (sdkErr) {
+            var sdkMsg = shortErr(sdkErr);
+            self.log('cam_control: sdk ' + iface + ' failed: ' + sdkMsg);
+            if (!hasNative) {
+                self.link[key] = 'err';
+                self.linkErr[key] = 'sdk: ' + sdkMsg;
+                self._notify();
+                return null;
+            }
+            return tryNative(sdkMsg).catch(function (natErr) {
+                var natMsg = shortErr(natErr);
+                self.link[key] = 'err';
+                self.linkErr[key] = 'sdk:' + sdkMsg + ' | nat:' + natMsg;
+                self.log('cam_control: native ' + iface + ' failed: ' + natMsg);
+                self._notify();
+                return null;
+            });
+        });
+    }
+
+    return tryNative('').catch(function (natErr) {
+        var natMsg = shortErr(natErr);
         self.link[key] = 'err';
-        self.log('cam_control: ' + iface + ' unavailable: ' + String(e && e.message || e));
+        self.linkErr[key] = 'nat: ' + natMsg;
+        self.log('cam_control: native ' + iface + ' failed: ' + natMsg);
         self._notify();
         return null;
     });
 };
 
+CameraController.prototype._connectMissing = function () {
+    var self = this;
+    if (self.connecting) return Promise.resolve();
+    self.connecting = true;
+    self.lastConnectAt = self.now();
+    // Connect one proxy at a time sequentially (native someip.node deadlocks on concurrent buildProxy calls)
+    return self._connectOne('icam', 'de.bmw.infotainment.video.cameraproxy.ICAM2Proxy')
+        .then(function () {
+            if (self.stopped) return null;
+            return self._connectOne('xv', 'de.bmw.dass.XView3D');
+        })
+        .then(function () {
+            if (self.stopped) return null;
+            if (!self.px.cam && !self.px.icam) {
+                return self._connectOne('cam', 'de.bmw.infotainment.video.cameraproxy.CameraProxy');
+            }
+            return null;
+        })
+        .then(function () {
+            self.connecting = false;
+        }, function () {
+            self.connecting = false;
+        });
+};
+
 CameraController.prototype.start = function () {
     var self = this;
     self.stopped = false;
-    return Promise.all([
-        self._connectProxy('icam', 'de.bmw.infotainment.video.cameraproxy.ICAM2Proxy'),
-        self._connectProxy('xv', 'de.bmw.dass.XView3D')
-    ]).then(function () {
+    return self._connectMissing().then(function () {
         if (self.stopped) return null;
         return self.tick();
     });
 };
 
-CameraController.prototype._icamCall = function (method, args) {
-    var p = this.px.icam;
-    if (!p) return Promise.reject(new Error('ICAM2Proxy not connected'));
+CameraController.prototype._callMethodOn = function (p, method, args) {
+    if (!p) return Promise.reject(new Error('proxy not connected'));
     if (typeof p[method] === 'function') return p[method](args);
     if (p._someIpProxy && typeof p._someIpProxy.callMethod === 'function') {
         return p._someIpProxy.callMethod(method, args, 10000);
     }
-    return Promise.reject(new Error('ICAM2Proxy has no ' + method));
+    if (typeof p.callMethod === 'function') {
+        return p.callMethod(method, args, 10000);
+    }
+    return Promise.reject(new Error('proxy has no ' + method));
+};
+
+CameraController.prototype._icamCall = function (method, args) {
+    if (this.px.cam) return this._callMethodOn(this.px.cam, method, args);
+    if (this.px.icam) return this._callMethodOn(this.px.icam, method, args);
+    return Promise.reject(new Error('ICAM2Proxy not connected'));
 };
 
 CameraController.prototype._readState = function () {
     var self = this;
     var readOne = function (p, prop) {
-        if (!p || !p[prop] || typeof p[prop].getValue !== 'function') return Promise.resolve(null);
-        return Promise.resolve().then(function () {
-            return p[prop].getValue();
-        }).catch(function () { return null; });
+        if (!p) return Promise.resolve(null);
+        if (p[prop] && typeof p[prop].getValue === 'function') {
+            return Promise.resolve().then(function () {
+                return p[prop].getValue();
+            }).catch(function () { return null; });
+        }
+        if (typeof p.getValue === 'function') {
+            return Promise.resolve().then(function () {
+                return p.getValue(prop, 5000);
+            }).catch(function () { return null; });
+        }
+        return Promise.resolve(null);
     };
     return Promise.all([
         readOne(self.px.xv, 'CurrentState'),
@@ -211,15 +331,9 @@ CameraController.prototype._releaseXv = function () {
 };
 
 CameraController.prototype._xvRequest = function (st) {
-    var p = this.px.xv;
+    var self = this;
+    var p = self.px.xv;
     if (!p) return Promise.reject(new Error('XView3D not connected'));
-    var call = function (arg) {
-        if (typeof p.changePerspective === 'function') return p.changePerspective(arg);
-        if (p._someIpProxy && typeof p._someIpProxy.callMethod === 'function') {
-            return p._someIpProxy.callMethod('changePerspective', arg, 10000);
-        }
-        return Promise.reject(new Error('XView3D has no changePerspective'));
-    };
     var byNum = {
         xView3DState: {
             application: wireVal(st.application, XV_APP),
@@ -227,11 +341,10 @@ CameraController.prototype._xvRequest = function (st) {
             perspective: Number(st.perspective) || 0
         }
     };
-    if (this.useWireNumbers) return call(byNum);
-    var self = this;
-    return call({ xView3DState: st }).catch(function () {
+    if (self.useWireNumbers) return self._callMethodOn(p, 'changePerspective', byNum);
+    return self._callMethodOn(p, 'changePerspective', { xView3DState: st }).catch(function () {
         self.useWireNumbers = true;
-        return call(byNum);
+        return self._callMethodOn(p, 'changePerspective', byNum);
     });
 };
 
@@ -278,78 +391,91 @@ CameraController.prototype.tick = function () {
         self._notify();
         return Promise.resolve();
     }
-    if (!self.px.icam && !self.px.xv) {
-        self.stateText = 'NO_CAMERA_SERVICE';
-        self._notify();
-        self._schedule(15000);
-        return Promise.resolve();
-    }
+
+    var missingAny = !self.px.icam || !self.px.xv;
+    var retryDue = missingAny && !self.connecting && (self.now() - self.lastConnectAt >= 15000);
+    var ensureConn = retryDue ? self._connectMissing() : Promise.resolve();
 
     self.busy = true;
     var want = self.wantPerspective();
 
-    return self._readState().then(function (s) {
-        self.ecuText = formatCamState(s);
-
-        if (isNotReady(s)) {
-            self.stateText = 'ECU_INIT';
-            self._schedule(3000);
+    return ensureConn.then(function () {
+        if (!self.px.icam && !self.px.xv) {
+            self.stateText = 'NO_CAMERA_SERVICE';
+            self._notify();
+            self._schedule(15000);
             return null;
         }
+        return self._readState().then(function (s) {
+            self.ecuText = formatCamState(s);
 
-        if (isFactoryView(s)) {
-            self.stateText = 'YIELDING_PARKING';
-            return self._releaseIcam().then(function () {
-                self.xvOwned = false;
-                self._schedule(2000);
-            });
-        }
+            if (isNotReady(s)) {
+                self.stateText = 'ECU_INIT';
+                self._schedule(3000);
+                return null;
+            }
 
-        // Check if requested perspective is already active
-        var activePersp = isDrActive(s) ? Number(s.perspective) : -1;
-        var okPersp = (want === 5 && (activePersp === 5 || activePersp === 6 || activePersp === 9 || activePersp === 10 || activePersp === 7))
-            || (want === 1 && activePersp === 1)
-            || (want === 2 && activePersp === 2)
-            || (self.useXv && (activePersp === 7 || activePersp === 9 || activePersp === 10));
+            if (isFactoryView(s)) {
+                self.stateText = 'YIELDING_PARKING';
+                return self._releaseIcam().then(function () {
+                    self.xvOwned = false;
+                    self._schedule(2000);
+                });
+            }
 
-        if (okPersp) {
-            self.stateText = 'ACTIVE';
-            self.icamTries = 0;
-            self._schedule(5000);
-            return null;
-        }
+            // Check if requested perspective is already active
+            var activePersp = isDrActive(s) ? Number(s.perspective) : -1;
+            var okPersp = (want === 5 && (activePersp === 5 || activePersp === 6 || activePersp === 9 || activePersp === 10 || activePersp === 7))
+                || (want === 1 && activePersp === 1)
+                || (want === 2 && activePersp === 2)
+                || (self.useXv && (activePersp === 7 || activePersp === 9 || activePersp === 10 || activePersp === 5 || activePersp === 6));
 
-        // Not active yet -> request via ICAM2Proxy or fallback XView3D
-        if (!self.useXv && self.px.icam) {
-            if (isOff(s) && self.icamTries >= 3 && self.px.xv) {
+            if (okPersp) {
+                self.stateText = 'ACTIVE';
+                self.icamTries = 0;
+                self._schedule(5000);
+                return null;
+            }
+
+            // Not active yet -> request via ICAM2Proxy or fallback XView3D
+            if (!self.useXv && self.px.icam) {
+                if (isOff(s) && self.icamTries >= 3 && self.px.xv) {
+                    self.useXv = true;
+                    self.log('cam_control: ICAM2Proxy left ECU at OFF, switching to XView3D fallback');
+                } else {
+                    self.icamTries++;
+                    self.stateText = 'REQUESTING_ICAM';
+                    return self._requestIcamView(want).then(function () {
+                        self._schedule(3000);
+                    }, function (e) {
+                        self.linkErr.icam = 'req err: ' + shortErr(e);
+                        self.log('cam_control: ICAM request failed: ' + shortErr(e));
+                        if (self.icamTries >= 2 && self.px.xv) self.useXv = true;
+                        self._schedule(5000);
+                    });
+                }
+            }
+
+            if ((self.useXv || !self.px.icam) && self.px.xv && isOff(s)) {
                 self.useXv = true;
-                self.log('cam_control: ICAM2Proxy left ECU at OFF, switching to XView3D fallback');
-            } else {
-                self.icamTries++;
-                self.stateText = 'REQUESTING_ICAM';
-                return self._requestIcamView(want).then(function () {
+                self.xvPrev = s;
+                self.xvOwned = true;
+                self.xvTries++;
+                var xvApp = (self.xvTries % 2 === 0) ? 'DR_STANDBY' : 'DR_ACTIVE';
+                var xvPersp = (want === 5) ? 7 : want;
+                self.stateText = 'REQUESTING_XVIEW3D';
+                return self._xvRequest({ application: xvApp, mode: 'MODE_MOSAIK', perspective: xvPersp }).then(function () {
                     self._schedule(3000);
                 }, function (e) {
-                    self.log('cam_control: ICAM request failed: ' + String(e && e.message || e));
+                    self.linkErr.xv = 'req err: ' + shortErr(e);
                     self._schedule(5000);
                 });
             }
-        }
 
-        if (self.useXv && self.px.xv && isOff(s)) {
-            self.xvPrev = s;
-            self.xvOwned = true;
-            self.stateText = 'REQUESTING_XVIEW3D';
-            return self._xvRequest({ application: 'DR_ACTIVE', mode: 'MODE_MOSAIK', perspective: 7 }).then(function () {
-                self._schedule(3000);
-            }, function () {
-                self._schedule(5000);
-            });
-        }
-
-        self.stateText = 'WAITING_ECU';
-        self._schedule(5000);
-        return null;
+            self.stateText = 'WAITING_ECU';
+            self._schedule(5000);
+            return null;
+        });
     }).then(function () {
         self.busy = false;
         self._notify();

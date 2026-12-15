@@ -5,6 +5,10 @@
   "version": "2.8.4",
   "vendor": "custom",
   "loggingId": "OA9C",
+  "requires": {
+    "idrive7-renderd": "2.1.7",
+    "mgu-inputgate": "1.0.0"
+  },
   "iconGlyph": "battery",
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
@@ -116,7 +120,12 @@
   "settings": [
     {
       "key": "range20",
-      "when": { "hybrid": ["auto", "yes"] },
+      "when": {
+        "hybrid": [
+          "auto",
+          "yes"
+        ]
+      },
       "label": "Electric range when full, 20 °C",
       "type": "number",
       "unit": "km",
@@ -138,7 +147,12 @@
     },
     {
       "key": "reserve",
-      "when": { "hybrid": ["auto", "yes"] },
+      "when": {
+        "hybrid": [
+          "auto",
+          "yes"
+        ]
+      },
       "label": "Engine starts at",
       "type": "choice",
       "default": "auto",
@@ -215,7 +229,12 @@
     },
     {
       "key": "designKwh",
-      "when": { "hybrid": ["auto", "yes"] },
+      "when": {
+        "hybrid": [
+          "auto",
+          "yes"
+        ]
+      },
       "label": "Battery size when new (gross)",
       "type": "number",
       "unit": "kWh",
@@ -236,7 +255,12 @@
     },
     {
       "key": "price",
-      "when": { "hybrid": ["auto", "yes"] },
+      "when": {
+        "hybrid": [
+          "auto",
+          "yes"
+        ]
+      },
       "label": "Electricity price",
       "type": "number",
       "unit": "EUR/kWh",

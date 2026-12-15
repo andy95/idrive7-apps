@@ -17,6 +17,7 @@ const { withAlpha } = require('./kit/canvas');
 const { makeLayer, dropLayer } = require('./kit/record');
 const Car = require('./kit/car');
 const pack = require('./kit/pack');
+const signalsLib = require('./kit/signals');
 const {
     PlateDatabase,
     ConfirmationTracker,
@@ -62,12 +63,26 @@ function fmtTime(ts) {
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
 
-function getSomeipBuilders() {
+function getSomeipInfo() {
+    var errs = [];
     try {
-        return require('oap-sdk').someipBuilders;
+        var sdk = require('oap-sdk');
+        if (sdk && sdk.someipBuilders && typeof sdk.someipBuilders.buildAndInitTypedProxy === 'function') {
+            return { builders: sdk.someipBuilders, error: '' };
+        }
+        errs.push('oap-sdk.someipBuilders missing');
     } catch (e) {
-        return null;
+        errs.push('oap-sdk: ' + String(e && e.message || e));
     }
+    try {
+        var direct = require('oap-sdk/src/someip/someipBuilders');
+        if (direct && typeof direct.buildAndInitTypedProxy === 'function') {
+            return { builders: direct, error: '' };
+        }
+    } catch (e2) {
+        errs.push('direct: ' + String(e2 && e2.message || e2));
+    }
+    return { builders: null, error: errs.join('; ').slice(0, 60) };
 }
 
 function createService(bg) {
@@ -108,7 +123,10 @@ function createService(bg) {
         previewH: 0,
         previewSplitRatio: 1.0,
         lastError: '',
-        icamStatus: { state: 'IDLE', ecu: '-', via: 'ICAM2Proxy', perspective: 5 },
+        icamStatus: {
+            state: 'IDLE', ecu: '-', via: 'ICAM2Proxy', perspective: 5,
+            icamLink: 'idle', xvLink: 'idle', icamErr: 'init', xvErr: 'init'
+        },
         lastScannedPlate: '--',
         lastScannedCam: '-',
         lastScannedAt: 0,
@@ -313,9 +331,14 @@ function createService(bg) {
         }
     }
 
+    const someipInfo = getSomeipInfo();
     const camCtrl = new CameraController({
         log: (m) => log.info(m),
-        someipBuilders: getSomeipBuilders(),
+        someipBuilders: someipInfo.builders,
+        sdkError: someipInfo.error,
+        signalsProxy: signalsLib && typeof signalsLib.proxy === 'function'
+            ? (iface, inst) => signalsLib.proxy(iface, inst)
+            : null,
         cameraMode: settings.get('cameraMode') || 'front_rear',
         enabled: settings.get('bgScan') !== false,
         onChange: (st) => { state.icamStatus = st; }
@@ -603,11 +626,13 @@ mgu.run({
                     ? (st.packets > 0 ? 'AKTYWNY STRUMIEN AVB + MSDK' : 'POLACZONO (OCZEKUJE NA AVB)')
                     : (isDemo ? 'SYMULACJA DEMO (BRAK DAEMONA)' : 'BRAK DAEMONA plate-guard-daemon');
 
-                cv.roundRect(36, topY + 58, leftW - 40, 76, 8, withAlpha(daemonCol, 0.14));
-                cv.strokeRoundRect(36, topY + 58, leftW - 40, 76, 8, 1.5, daemonCol);
-                cv.text('DAEMON AVB:', 54, topY + 86, 18, t.dim, { font: 'bold' });
-                cv.text(daemonTxt, 195, topY + 86, 20, daemonCol, { font: 'bold' });
-                cv.text('ECU ICAM: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', ' + st.icamStatus.via + ') | ' + Math.round(speed) + ' km/h', 54, topY + 118, 17, t.text);
+                cv.roundRect(36, topY + 54, leftW - 40, 82, 8, withAlpha(daemonCol, 0.14));
+                cv.strokeRoundRect(36, topY + 54, leftW - 40, 82, 8, 1.5, daemonCol);
+                cv.text('DAEMON AVB:', 54, topY + 80, 18, t.dim, { font: 'bold' });
+                cv.text(daemonTxt, 195, topY + 80, 20, daemonCol, { font: 'bold' });
+                cv.text('ECU: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', ' + st.icamStatus.via + ') | ' + Math.round(speed) + ' km/h', 54, topY + 105, 16, t.text);
+                cv.text('ICAM: ' + (st.icamStatus.icamErr || st.icamStatus.icamLink || '-') + '  |  XV: ' + (st.icamStatus.xvErr || st.icamStatus.xvLink || '-'),
+                    54, topY + 127, 14, (st.icamStatus.icamLink === 'ok' || st.icamStatus.xvLink === 'ok') ? GO : WARN);
 
                 // Telemetry boxes: Resolution / FPS and SEI / Perspectives
                 const cardW = (leftW - 56) / 2;
@@ -656,8 +681,8 @@ mgu.run({
                     cv.strokeRoundRect(rx + 22, topY + 62, rw - 44, 240, 10, 2.5, acol);
 
                     cv.text(isFresh ? 'WYKRYTO POJAZD Z BAZY!' : 'OSTATNIE ZDARZENIE (' + fmtTime(alert.at) + ')', rx + 42, topY + 98, 22, acol, { font: 'bold' });
-                    cv.text(alert.plate, rx + 42, topY + 168, 62, '#ffffff', { font: 'num' });
-                    cv.text((alert.brand + ' ' + alert.model).trim() || 'Nieznany model', rx + 42, topY + 216, 28, t.text, { font: 'bold' });
+                    cv.text(alert.plate, rx + 42, topY + 168, 58, '#ffffff', { font: 'bold' });
+                    cv.text((alert.brand + ' ' + alert.model).trim() || 'Pojazd z bazy lokalnej', rx + 42, topY + 216, 26, t.text, { font: 'bold' });
                     cv.text('Kolor: ' + (alert.color || '-') + '  |  Rejon: ' + (alert.county || alert.province || '-'), rx + 42, topY + 252, 20, t.dim);
                     cv.text('Kamera: ' + (alert.camera === 'rear' ? 'TYL' : 'PRZOD') + '  |  Dopasowanie: ' + alert.matchType + ' (' + Math.round((alert.score || 1) * 100) + '%)', rx + 42, topY + 284, 18, M_CYAN);
                 } else {
@@ -669,9 +694,9 @@ mgu.run({
                 }
 
                 cv.text('BEZPIECZENSTWO I REGULY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
-                cv.text('• Ustepowanie PDC/360: AKTYWNE | Limit CPU daemona: 35%', rx + 24, topY + 370, 19, t.text);
-                cv.text('• Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Potw: ' + (settings.get('confirmFrames') || 2) + ' kl.', rx + 24, topY + 402, 19, t.text);
-                cv.text('• Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
+                cv.text('- Ustepowanie PDC/360: AKTYWNE | Limit CPU daemona: 35%', rx + 24, topY + 370, 19, t.text);
+                cv.text('- Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Potw: ' + (settings.get('confirmFrames') || 2) + ' kl.', rx + 24, topY + 402, 19, t.text);
+                cv.text('- Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
 
             function renderTab_Preview(cv, t, isDemo, speed) {
@@ -765,22 +790,27 @@ mgu.run({
                 const resStr = srcW > 0 ? (srcW + 'x' + srcH) : '--';
 
                 // Card 1: Resolution & FPS
-                cv.roundRect(rx + 20, topY + 52, rw - 40, 84, 8, withAlpha('#ffffff', 0.04));
-                cv.strokeRoundRect(rx + 20, topY + 52, rw - 40, 84, 8, 1.5, withAlpha(GO, 0.55));
-                cv.text('ROZDZIELCZOSC KLATKI I FPS', rx + 36, topY + 78, 15, t.dim, { font: 'bold' });
-                cv.text(resStr + ' @ ' + liveFps.toFixed(1) + ' fps', rx + 36, topY + 118, 30, GO, { font: 'num' });
+                cv.roundRect(rx + 20, topY + 48, rw - 40, 72, 8, withAlpha('#ffffff', 0.04));
+                cv.strokeRoundRect(rx + 20, topY + 48, rw - 40, 72, 8, 1.5, withAlpha(GO, 0.55));
+                cv.text('ROZDZIELCZOSC KLATKI I FPS', rx + 36, topY + 72, 14, t.dim, { font: 'bold' });
+                cv.text(resStr + ' @ ' + liveFps.toFixed(1) + ' fps', rx + 36, topY + 108, 28, GO, { font: 'num' });
 
-                // Card 2: AVB + MSDK + ECU
+                // Card 2: AVB + MSDK + ECU (with separate ICAM2Proxy / XView3D link details)
                 const avbCol = st.daemonConnected ? (st.avbUp ? GO : WARN) : (isDemo ? M_CYAN : CRIT);
                 const avbState = st.daemonConnected ? (st.avbUp ? 'OK' : 'BRAK') : (isDemo ? 'DEMO' : 'OFF');
                 const msdkCol = st.daemonConnected ? (st.msdkUp ? GO : WARN) : (isDemo ? M_CYAN : CRIT);
                 const msdkState = st.daemonConnected ? (st.msdkUp ? 'OK' : 'BRAK') : (isDemo ? 'DEMO' : 'OFF');
-                cv.roundRect(rx + 20, topY + 146, rw - 40, 92, 8, withAlpha('#ffffff', 0.04));
-                cv.text('AVB:', rx + 36, topY + 174, 16, t.dim, { font: 'bold' });
-                cv.text(avbState + ' (pkt ' + st.packets + ', luki ' + st.gaps + ')', rx + 90, topY + 174, 16, avbCol, { font: 'bold' });
-                cv.text('MSDK:', rx + 36, topY + 202, 16, t.dim, { font: 'bold' });
-                cv.text(msdkState + ' (dekod. ' + st.decodedFrames + ' kl. | ' + Math.round(speed) + ' km/h)', rx + 102, topY + 202, 16, msdkCol, { font: 'bold' });
-                cv.text('ECU: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', p' + st.icamStatus.perspective + ', ' + st.icamStatus.via + ')', rx + 36, topY + 228, 15, t.dim);
+                const icamCol = st.icamStatus.icamLink === 'ok' ? GO : WARN;
+                const xvCol = st.icamStatus.xvLink === 'ok' ? GO : WARN;
+                cv.roundRect(rx + 20, topY + 128, rw - 40, 122, 8, withAlpha('#ffffff', 0.04));
+                cv.text('AVB: ' + avbState + ' (pkt ' + st.packets + ') | MSDK: ' + msdkState + ' (' + st.decodedFrames + ' kl.)',
+                    rx + 36, topY + 153, 15, st.daemonConnected ? (st.avbUp && st.msdkUp ? GO : WARN) : avbCol, { font: 'bold' });
+                cv.text('ECU: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', p' + st.icamStatus.perspective + ', ' + Math.round(speed) + ' km/h)',
+                    rx + 36, topY + 178, 14, t.text);
+                cv.text('ICAM2Proxy: ' + String(st.icamStatus.icamErr || st.icamStatus.icamLink || '-').slice(0, 44),
+                    rx + 36, topY + 204, 14, icamCol);
+                cv.text('XView3D:    ' + String(st.icamStatus.xvErr || st.icamStatus.xvLink || '-').slice(0, 44),
+                    rx + 36, topY + 229, 14, xvCol);
 
                 // Card 3: SEI tags & hex
                 const perspKeys = Object.keys(st.perspCounts || {});
@@ -791,10 +821,10 @@ mgu.run({
                 const seiPersp = pMeta && pMeta.persp >= 0 ? pMeta.persp : st.lastPersp;
                 const seiHex = (pMeta && pMeta.sei) || st.lastSeiHex || '';
 
-                cv.roundRect(rx + 20, topY + 248, rw - 40, 102, 8, withAlpha('#ffffff', 0.04));
-                cv.text('SEI app=' + seiApp + ' persp=' + seiPersp + '  |  Liczniki: ' + perspMapStr.slice(0, 28), rx + 36, topY + 276, 15, M_CYAN, { font: 'bold' });
-                cv.text('SEI hex (1/2): ' + (seiHex ? seiHex.slice(0, 42) : '--'), rx + 36, topY + 306, 14, t.text);
-                cv.text('SEI hex (2/2): ' + (seiHex.length > 42 ? seiHex.slice(42, 84) : (st.lastError ? st.lastError.slice(0, 42) : '--')), rx + 36, topY + 332, 14, st.lastError && !seiHex ? WARN : t.dim);
+                cv.roundRect(rx + 20, topY + 258, rw - 40, 94, 8, withAlpha('#ffffff', 0.04));
+                cv.text('SEI app=' + seiApp + ' persp=' + seiPersp + '  |  Liczniki: ' + perspMapStr.slice(0, 28), rx + 36, topY + 283, 15, M_CYAN, { font: 'bold' });
+                cv.text('SEI hex (1/2): ' + (seiHex ? seiHex.slice(0, 42) : '--'), rx + 36, topY + 311, 14, t.text);
+                cv.text('SEI hex (2/2): ' + (seiHex.length > 42 ? seiHex.slice(42, 84) : (st.lastError ? st.lastError.slice(0, 42) : '--')), rx + 36, topY + 337, 14, st.lastError && !seiHex ? WARN : t.dim);
 
                 // Card 4: Auto analysis of front_rear layout
                 const splitRatio = (pMeta && pMeta.splitRatio) || st.previewSplitRatio || 1.0;

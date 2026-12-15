@@ -5,6 +5,10 @@
   "version": "1.7.19",
   "vendor": "custom",
   "loggingId": "OA9F",
+  "requires": {
+    "idrive7-renderd": "2.1.7",
+    "mgu-inputgate": "1.0.0"
+  },
   "maxDiskUsage": 104857600,
   "iconGlyph": "doom",
   "signals": {
@@ -91,7 +95,12 @@
     }
   ],
   "settings": [
-    {"key": "parkedOnly", "label": "Parked only (pauses while driving)", "type": "bool", "default": true},
+    {
+      "key": "parkedOnly",
+      "label": "Parked only (pauses while driving)",
+      "type": "bool",
+      "default": true
+    },
     {
       "key": "skill",
       "label": "Difficulty (new game)",
