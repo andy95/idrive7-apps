@@ -26,6 +26,7 @@ const {
 } = require('./plate_matcher');
 const { CameraController } = require('./cam_control');
 const { parsePgmBuffer, drawPgmRle, buildDemoPreview } = require('./preview_pgm');
+const { createAudioAlerter } = require('./sound_alert');
 
 const W = 1600, H = 520;
 const GO = '#2fd27a';
@@ -120,15 +121,30 @@ function createService(bg) {
         frontFrames: 0,
         rearFrames: 0,
         otherCamFrames: 0,
+        activeCam: 'front',
+        switchPending: false,
         capturing: false,
         capturedCount: 0,
         captureDir: '/var/opt/plate-guard/captures',
         previewPath: '/run/plate-guard/preview.pgm',
+        frontPreviewPath: '/run/plate-guard/preview_front.pgm',
+        rearPreviewPath: '/run/plate-guard/preview_rear.pgm',
         previewSeq: 0,
+        frontPreviewSeq: 0,
+        rearPreviewSeq: 0,
         previewW: 0,
         previewH: 0,
         previewSplitRatio: 1.0,
         previewReadErr: '',
+        frontPreviewErr: '',
+        rearPreviewErr: '',
+        ocrRuns: 0,
+        ocrHits: 0,
+        lastOcrConf: 0,
+        lastOcrBox: null,
+        frontOcr: null,
+        rearOcr: null,
+        lastAudioStatus: '',
         lastError: '',
         bootLogLines: [],
         daemonBinExists: false,
@@ -215,12 +231,19 @@ function createService(bg) {
         });
     }
 
+    const alerter = createAudioAlerter({
+        log: (m) => log.warn(m),
+        getSomeipBuilders: () => getSomeipInfo().builders,
+        getSharedDir: () => (bg && typeof bg.getSharedFolder === 'function' ? bg.getSharedFolder('mediaFolder') : null)
+    });
+
     function processOcrReading(rawPlate, camera, speedKmh, opts) {
         opts = opts || {};
         const norm = normalizePlate(rawPlate);
         state.lastScannedPlate = norm || '--';
         state.lastScannedCam = camera || 'front';
         state.lastScannedAt = Date.now();
+        if (opts.conf != null) state.lastOcrConf = Number(opts.conf) || 0;
 
         if (!isValidPolishPlateFormat(norm)) return null;
         const match = db.lookup(norm, {
@@ -256,12 +279,22 @@ function createService(bg) {
         if (state.history.length > 30) state.history.length = 30;
         saveHistory();
         log.info('ALERT HIT [' + alertEntry.camera + ']: ' + alertEntry.plate + ' (' + alertEntry.brand + ' ' + alertEntry.model + ')');
+        if (settings.get('soundAlert') !== false && !opts.silent) {
+            state.lastAudioStatus = 'odtwarzanie...';
+            alerter.play().then((r) => {
+                state.lastAudioStatus = r && r.ok ? 'OK (OAP overlay)' : (r && r.skipped ? 'pominieto (cooldown)' : String(r && r.reason || 'err'));
+            }).catch((e) => {
+                state.lastAudioStatus = 'err: ' + String(e && e.message || e).slice(0, 32);
+            });
+        }
         return { match, confirmed: true, alert: alertEntry };
     }
 
     let daemonSock = null;
     let daemonTimer = null;
     let lastPreviewSent = null;
+    let lastSpeedSent = -1;
+    let lastActiveCamSent = '';
     function sendToDaemon(obj) {
         if (!daemonSock || daemonSock.destroyed || !state.daemonConnected) return false;
         try {
@@ -306,10 +339,18 @@ function createService(bg) {
             sock.setEncoding('utf8');
             sock.on('connect', () => {
                 state.daemonConnected = true;
-                state.daemonStatus = 'Polaczono z daemonem AVB/MSDK';
+                state.daemonStatus = 'Polaczono z daemonem AVB/MSDK/ALPR';
                 sendToDaemon({ op: 'mode', cameraMode: settings.get('cameraMode') || 'front_rear' });
+                if (state.icamStatus && state.icamStatus.activeCam) {
+                    sendToDaemon({ op: 'activeCam', camera: state.icamStatus.activeCam, pending: !!state.icamStatus.switchPending });
+                }
                 if (lastPreviewSent) {
-                    sendToDaemon({ op: 'preview', enabled: !!lastPreviewSent.enabled, intervalMs: lastPreviewSent.intervalMs || 900 });
+                    sendToDaemon({
+                        op: 'preview',
+                        enabled: !!lastPreviewSent.enabled,
+                        intervalMs: lastPreviewSent.intervalMs || 900,
+                        zoom: !!lastPreviewSent.zoom
+                    });
                 }
             });
             sock.on('data', (chunk) => {
@@ -342,17 +383,39 @@ function createService(bg) {
                             state.frontFrames = Number(msg.frontFrames) || 0;
                             state.rearFrames = Number(msg.rearFrames) || 0;
                             state.otherCamFrames = Number(msg.otherCamFrames) || 0;
+                            if (msg.activeCam) state.activeCam = msg.activeCam;
+                            state.switchPending = !!msg.switchPending;
                             state.capturing = !!msg.capturing;
                             state.capturedCount = Number(msg.capturedCount) || 0;
                             if (msg.captureDir) state.captureDir = msg.captureDir;
                             if (msg.previewPath) state.previewPath = msg.previewPath;
+                            if (msg.frontPreviewPath) state.frontPreviewPath = msg.frontPreviewPath;
+                            if (msg.rearPreviewPath) state.rearPreviewPath = msg.rearPreviewPath;
                             if (msg.previewSeq != null) state.previewSeq = Number(msg.previewSeq) || 0;
+                            if (msg.frontPreviewSeq != null) state.frontPreviewSeq = Number(msg.frontPreviewSeq) || 0;
+                            if (msg.rearPreviewSeq != null) state.rearPreviewSeq = Number(msg.rearPreviewSeq) || 0;
                             if (msg.previewW != null) state.previewW = Number(msg.previewW) || 0;
                             if (msg.previewH != null) state.previewH = Number(msg.previewH) || 0;
                             if (msg.previewSplitRatio != null) state.previewSplitRatio = Number(msg.previewSplitRatio) || 1.0;
+                            if (msg.ocrRuns != null) state.ocrRuns = Number(msg.ocrRuns) || 0;
+                            if (msg.ocrHits != null) state.ocrHits = Number(msg.ocrHits) || 0;
+                            if (msg.lastOcrPlate) state.lastScannedPlate = msg.lastOcrPlate;
+                            if (msg.lastOcrCam) state.lastScannedCam = msg.lastOcrCam;
+                            if (msg.lastOcrConf != null) state.lastOcrConf = Number(msg.lastOcrConf) || 0;
                             state.lastError = msg.lastError || '';
                         } else if (msg.type === 'ocr' && msg.plate) {
-                            processOcrReading(msg.plate, msg.camera || 'front', msg.speedKmh);
+                            const camTag = msg.camera || state.activeCam || 'front';
+                            const ocrRec = {
+                                plate: normalizePlate(msg.plate),
+                                cam: camTag,
+                                conf: Number(msg.conf) || 0,
+                                box: msg.box || null,
+                                at: Date.now()
+                            };
+                            state.lastOcrBox = ocrRec;
+                            if (camTag === 'rear') state.rearOcr = ocrRec;
+                            else if (camTag === 'front') state.frontOcr = ocrRec;
+                            processOcrReading(msg.plate, camTag, msg.speedKmh, { conf: ocrRec.conf });
                         }
                     } catch (ignore) { /* ignore malformed line */ }
                 }
@@ -378,7 +441,14 @@ function createService(bg) {
             : null,
         cameraMode: settings.get('cameraMode') || 'front_rear',
         enabled: settings.get('bgScan') !== false,
-        onChange: (st) => { state.icamStatus = st; }
+        onChange: (st) => {
+            state.icamStatus = st;
+            const key = String(st.activeCam || 'front') + ':' + (st.switchPending ? '1' : '0');
+            if (key !== lastActiveCamSent && state.daemonConnected) {
+                lastActiveCamSent = key;
+                sendToDaemon({ op: 'activeCam', camera: st.activeCam || 'front', pending: !!st.switchPending });
+            }
+        }
     });
 
     function startDaemonsLater() {
@@ -418,13 +488,23 @@ function createService(bg) {
                 tag: settings.get('cameraMode') || 'front_rear'
             });
         },
-        setPreviewEnabled(enabled, intervalMs) {
+        setPreviewEnabled(enabled, intervalMs, zoom) {
             const iv = intervalMs || 900;
-            if (lastPreviewSent && lastPreviewSent.enabled === !!enabled && lastPreviewSent.intervalMs === iv) {
+            const z = !!zoom;
+            if (lastPreviewSent && lastPreviewSent.enabled === !!enabled &&
+                lastPreviewSent.intervalMs === iv && lastPreviewSent.zoom === z) {
                 return true;
             }
-            lastPreviewSent = { enabled: !!enabled, intervalMs: iv };
-            return sendToDaemon({ op: 'preview', enabled: !!enabled, intervalMs: iv });
+            lastPreviewSent = { enabled: !!enabled, intervalMs: iv, zoom: z };
+            return sendToDaemon({ op: 'preview', enabled: !!enabled, intervalMs: iv, zoom: z });
+        },
+        updateSpeed(kmh) {
+            const v = Math.max(0, Math.round(Number(kmh) || 0));
+            if (Math.abs(v - lastSpeedSent) >= 2 && state.daemonConnected) {
+                lastSpeedSent = v;
+                return sendToDaemon({ op: 'speed', kmh: v });
+            }
+            return false;
         },
         requestSnapshot() {
             return sendToDaemon({ op: 'snapshot' });
@@ -469,44 +549,57 @@ mgu.run({
 
             // Preview state for PODGLAD tab
             let previewPaused = false;
+            let previewZoom = false;
             let snapshotWaitSeq = -1;
-            let previewData = null;
-            let previewLayer = null;
-            let previewLayerKey = '';
+            const slots = {
+                single: { layer: null, key: '', data: null },
+                front: { layer: null, key: '', data: null },
+                rear: { layer: null, key: '', data: null }
+            };
             let demoPreviewStep = 0;
             let lastDemoPreviewAt = 0;
             let lastDaemonPreviewAttemptAt = 0;
 
-            function dropCurrentPreviewLayer() {
-                if (!previewLayer) return;
-                try { dropLayer(previewLayer); } catch (ignore) { /* ok */ }
+            function dropSlotLayer(slotName) {
+                const sl = slots[slotName];
+                if (!sl || !sl.layer) return;
+                try { dropLayer(sl.layer); } catch (ignore) { /* ok */ }
                 try {
                     if (ctx.display && ctx.display.gpu) {
-                        ctx.display.gpu.dropLayer(previewLayer.layerId);
+                        ctx.display.gpu.dropLayer(sl.layer.layerId);
                     }
                 } catch (ignore) { /* ok */ }
-                previewLayer = null;
-                previewLayerKey = '';
+                sl.layer = null;
+                sl.key = '';
             }
 
-            function ensurePreviewLayer(pgm, isDemo, seqValue) {
+            function dropAllPreviewLayers() {
+                dropSlotLayer('single');
+                dropSlotLayer('front');
+                dropSlotLayer('rear');
+            }
+
+            function ensureSlotLayer(slotName, pgm, isDemo, seqValue, boxMaxW, boxMaxH) {
                 if (!pgm || pgm.width <= 0 || pgm.height <= 0) return;
-                const boxMaxW = 920;
-                const boxMaxH = 332;
+                const sl = slots[slotName];
                 const scale = Math.min(boxMaxW / pgm.width, boxMaxH / pgm.height);
                 const dstW = Math.max(16, Math.round(pgm.width * scale));
                 const dstH = Math.max(16, Math.round(pgm.height * scale));
                 const seq = seqValue != null ? seqValue : (pgm.meta && pgm.meta.seq ? pgm.meta.seq : 0);
-                const key = (isDemo ? 'demo:' : 'live:') + seq + ':' + dstW + 'x' + dstH;
-                if (key === previewLayerKey && previewLayer) return;
+                const zoomTag = pgm.meta && pgm.meta.zoom ? 'z1' : 'z0';
+                const key = slotName + ':' + (isDemo ? 'demo:' : 'live:') + seq + ':' + zoomTag + ':' + dstW + 'x' + dstH;
+                if (key === sl.key && sl.layer) {
+                    sl.data.pgm = pgm;
+                    return;
+                }
 
-                dropCurrentPreviewLayer();
+                dropSlotLayer(slotName);
                 let rects = 0;
-                previewLayer = makeLayer(dstW, dstH, (lc) => {
+                sl.layer = makeLayer(dstW, dstH, (lc) => {
                     rects = drawPgmRle(lc, pgm, dstW, dstH);
                 }, 1);
-                previewLayerKey = key;
-                previewData = {
+                sl.key = key;
+                sl.data = {
                     seq,
                     at: Date.now(),
                     pgm,
@@ -517,65 +610,105 @@ mgu.run({
                 };
             }
 
-            function readLivePreviewFile() {
+            function readLiveSlotFile(slotName, filePath, seqHint, boxMaxW, boxMaxH) {
                 const st = svc.state;
-                if (!st.previewPath) {
-                    st.previewReadErr = 'Brak sciezki previewPath';
+                const setErr = (msg) => {
+                    if (slotName === 'front') st.frontPreviewErr = msg;
+                    else if (slotName === 'rear') st.rearPreviewErr = msg;
+                    else st.previewReadErr = msg;
+                };
+                if (!filePath) {
+                    setErr('Brak sciezki PGM');
                     return false;
                 }
                 try {
-                    if (!fs.existsSync(st.previewPath)) {
-                        st.previewReadErr = 'Brak pliku ' + st.previewPath;
+                    if (!fs.existsSync(filePath)) {
+                        setErr('Brak pliku ' + filePath);
                         return false;
                     }
-                    const buf = fs.readFileSync(st.previewPath);
+                    const buf = fs.readFileSync(filePath);
                     const parsed = parsePgmBuffer(buf);
                     if (!parsed) {
-                        st.previewReadErr = 'Nieprawidlowy format PGM (' + buf.length + ' B)';
+                        setErr('Nieprawidlowy PGM (' + buf.length + ' B)');
                         return false;
                     }
-                    const seq = (parsed.meta && parsed.meta.seq) || st.previewSeq || 1;
-                    if (snapshotWaitSeq >= 0 && seq > snapshotWaitSeq) {
+                    const seq = (parsed.meta && parsed.meta.seq) || seqHint || 1;
+                    if (slotName === 'single' && snapshotWaitSeq >= 0 && st.previewSeq > snapshotWaitSeq) {
                         snapshotWaitSeq = -1;
                     }
-                    st.previewReadErr = '';
-                    ensurePreviewLayer(parsed, false, seq);
+                    setErr('');
+                    ensureSlotLayer(slotName, parsed, false, seq, boxMaxW, boxMaxH);
                     return true;
                 } catch (e) {
-                    st.previewReadErr = 'Blad odczytu PGM: ' + String(e && e.message || e).slice(0, 64);
+                    setErr('Blad odczytu PGM: ' + String(e && e.message || e).slice(0, 64));
                     return false;
+                }
+            }
+
+            function readCurrentLivePreviews() {
+                const st = svc.state;
+                const camMode = settings.get('cameraMode') || 'front_rear';
+                if (camMode === 'front_rear') {
+                    dropSlotLayer('single');
+                    readLiveSlotFile('front', st.frontPreviewPath, st.frontPreviewSeq, 446, 224);
+                    readLiveSlotFile('rear', st.rearPreviewPath, st.rearPreviewSeq, 446, 224);
+                } else {
+                    dropSlotLayer('front');
+                    dropSlotLayer('rear');
+                    readLiveSlotFile('single', st.previewPath, st.previewSeq, 920, 332);
                 }
             }
 
             function refreshPreviewIfNeeded(isDemo) {
                 if (activeTab !== 1) {
-                    if (svc.state.daemonConnected) svc.setPreviewEnabled(false, 900);
+                    if (svc.state.daemonConnected) svc.setPreviewEnabled(false, 900, previewZoom);
                     return;
                 }
                 const st = svc.state;
                 const now = Date.now();
+                const camMode = settings.get('cameraMode') || 'front_rear';
                 const explicitDemo = settings.get('demo') === 'on';
                 if (st.daemonConnected || (!explicitDemo && !isDemo)) {
-                    if (st.daemonConnected) svc.setPreviewEnabled(!previewPaused, 900);
+                    if (st.daemonConnected) svc.setPreviewEnabled(!previewPaused, 900, previewZoom);
                     const wantSnapshot = snapshotWaitSeq >= 0 && st.previewSeq > snapshotWaitSeq;
-                    const wantLive = !previewPaused && (now - lastDaemonPreviewAttemptAt > 650) &&
-                        (!previewData || previewData.isDemo || st.previewSeq !== previewData.seq);
-                    if (wantSnapshot || wantLive || (!previewData && now - lastDaemonPreviewAttemptAt > 900)) {
+                    let needsLive = false;
+                    if (camMode === 'front_rear') {
+                        const fd = slots.front.data;
+                        const rd = slots.rear.data;
+                        needsLive = !fd || !rd || fd.isDemo || rd.isDemo ||
+                            (st.frontPreviewSeq && fd.seq !== st.frontPreviewSeq) ||
+                            (st.rearPreviewSeq && rd.seq !== st.rearPreviewSeq);
+                    } else {
+                        const sd = slots.single.data;
+                        needsLive = !sd || sd.isDemo || (st.previewSeq && sd.seq !== st.previewSeq);
+                    }
+                    if (wantSnapshot || (!previewPaused && needsLive && (now - lastDaemonPreviewAttemptAt > 500)) ||
+                        ((!slots.single.data && !slots.front.data && !slots.rear.data) && now - lastDaemonPreviewAttemptAt > 900)) {
                         lastDaemonPreviewAttemptAt = now;
-                        readLivePreviewFile();
+                        readCurrentLivePreviews();
                     }
                     return;
                 }
 
                 if (isDemo) {
-                    const wantDemo = !previewData || (!previewPaused && now - lastDemoPreviewAt > 1400);
+                    const needInit = camMode === 'front_rear' ? (!slots.front.data || !slots.rear.data) : !slots.single.data;
+                    const wantDemo = needInit || (!previewPaused && now - lastDemoPreviewAt > 1400);
                     if (wantDemo) {
                         lastDemoPreviewAt = now;
                         demoPreviewStep++;
-                        const camMode = settings.get('cameraMode') || 'front_rear';
-                        const demoPgm = buildDemoPreview(camMode, demoPreviewStep);
                         st.previewReadErr = '';
-                        ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                        if (camMode === 'front_rear') {
+                            dropSlotLayer('single');
+                            const fPgm = buildDemoPreview(camMode, demoPreviewStep, { cam: 'front', zoom: previewZoom });
+                            const rPgm = buildDemoPreview(camMode, demoPreviewStep, { cam: 'rear', zoom: previewZoom });
+                            ensureSlotLayer('front', fPgm, true, fPgm.meta.seq, 446, 224);
+                            ensureSlotLayer('rear', rPgm, true, rPgm.meta.seq, 446, 224);
+                        } else {
+                            dropSlotLayer('front');
+                            dropSlotLayer('rear');
+                            const demoPgm = buildDemoPreview(camMode, demoPreviewStep, { zoom: previewZoom });
+                            ensureSlotLayer('single', demoPgm, true, demoPgm.meta.seq, 920, 332);
+                        }
                     }
                 }
             }
@@ -583,44 +716,64 @@ mgu.run({
             function togglePreviewPause() {
                 previewPaused = !previewPaused;
                 if (svc.state.daemonConnected) {
-                    svc.setPreviewEnabled(activeTab === 1 && !previewPaused, 900);
+                    svc.setPreviewEnabled(activeTab === 1 && !previewPaused, 900, previewZoom);
+                }
+                updateBarButtons();
+            }
+
+            function togglePreviewZoom() {
+                previewZoom = !previewZoom;
+                dropAllPreviewLayers();
+                lastDaemonPreviewAttemptAt = 0;
+                if (svc.state.daemonConnected) {
+                    svc.setPreviewEnabled(activeTab === 1 && !previewPaused, 900, previewZoom);
+                    svc.requestSnapshot();
+                } else if (settings.get('demo') === 'on') {
+                    lastDemoPreviewAt = 0;
                 }
                 updateBarButtons();
             }
 
             function triggerPreviewSnapshot() {
                 const st = svc.state;
+                const camMode = settings.get('cameraMode') || 'front_rear';
                 if (settings.get('demo') === 'on') {
                     demoPreviewStep++;
                     lastDemoPreviewAt = Date.now();
-                    const camMode = settings.get('cameraMode') || 'front_rear';
-                    const demoPgm = buildDemoPreview(camMode, demoPreviewStep);
                     st.previewReadErr = '';
-                    ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                    if (camMode === 'front_rear') {
+                        const fPgm = buildDemoPreview(camMode, demoPreviewStep, { cam: 'front', zoom: previewZoom });
+                        const rPgm = buildDemoPreview(camMode, demoPreviewStep, { cam: 'rear', zoom: previewZoom });
+                        ensureSlotLayer('front', fPgm, true, fPgm.meta.seq, 446, 224);
+                        ensureSlotLayer('rear', rPgm, true, rPgm.meta.seq, 446, 224);
+                    } else {
+                        const demoPgm = buildDemoPreview(camMode, demoPreviewStep, { zoom: previewZoom });
+                        ensureSlotLayer('single', demoPgm, true, demoPgm.meta.seq, 920, 332);
+                    }
                     return;
                 }
                 if (!st.daemonConnected && st.daemonSockExists) {
                     svc.connectDaemon();
                 }
                 if (st.daemonConnected) {
-                    const curSeq = previewData && !previewData.isDemo ? previewData.seq : 0;
-                    snapshotWaitSeq = Math.max(st.previewSeq || 0, curSeq);
+                    const curSeq = st.previewSeq || 0;
+                    snapshotWaitSeq = curSeq;
                     svc.requestSnapshot();
-                    readLivePreviewFile();
+                    readCurrentLivePreviews();
                     return;
                 }
-                readLivePreviewFile();
+                readCurrentLivePreviews();
             }
 
             function cycleCameraMode() {
-                const order = ['front_rear', 'front_only', 'rear_only'];
+                const order = ['front_rear', 'front_only', 'rear_only', 'all_cams'];
                 const cur = settings.get('cameraMode') || 'front_rear';
                 const next = order[(order.indexOf(cur) + 1) % order.length];
                 settings.set('cameraMode', next);
-                if (!svc.state.daemonConnected && previewPaused) {
-                    demoPreviewStep++;
-                    const demoPgm = buildDemoPreview(next, demoPreviewStep);
-                    ensurePreviewLayer(demoPgm, true, demoPgm.meta.seq);
+                dropAllPreviewLayers();
+                lastDaemonPreviewAttemptAt = 0;
+                if (!svc.state.daemonConnected) {
+                    lastDemoPreviewAt = 0;
                 }
             }
 
@@ -687,18 +840,19 @@ mgu.run({
                 const st = svc.state;
                 const camMode = settings.get('cameraMode') || 'front_rear';
 
-                G.panel(cv, t, 16, topY, leftW, h, 'DIAGNOSTYKA STRUMIENIA KAMER (ETAP 1)');
+                G.panel(cv, t, 16, topY, leftW, h, 'DIAGNOSTYKA I SKANER ALPR/OCR (ETAP 2)');
 
                 const daemonCol = st.daemonConnected ? (st.packets > 0 ? GO : M_CYAN) : (isDemo ? M_CYAN : WARN);
                 const daemonTxt = st.daemonConnected
-                    ? (st.packets > 0 ? 'AKTYWNY STRUMIEN AVB + MSDK' : 'POLACZONO (OCZEKUJE NA AVB)')
+                    ? (st.packets > 0 ? 'AKTYWNY ALPR + AVB + MSDK' : 'POLACZONO (OCZEKUJE NA AVB)')
                     : (isDemo ? 'SYMULACJA DEMO (BRAK DAEMONA)' : 'BRAK DAEMONA plate-guard-daemon');
 
                 cv.roundRect(36, topY + 54, leftW - 40, 82, 8, withAlpha(daemonCol, 0.14));
                 cv.strokeRoundRect(36, topY + 54, leftW - 40, 82, 8, 1.5, daemonCol);
                 cv.text('DAEMON AVB:', 54, topY + 80, 18, t.dim, { font: 'bold' });
                 cv.text(daemonTxt, 195, topY + 80, 20, daemonCol, { font: 'bold' });
-                cv.text('ECU: ' + st.icamStatus.state + ' (' + st.icamStatus.ecu + ', ' + st.icamStatus.via + ') | ' + Math.round(speed) + ' km/h', 54, topY + 105, 16, t.text);
+                const camLabel = st.icamStatus.activeCam ? (' [' + String(st.icamStatus.activeCam).toUpperCase() + ']') : '';
+                cv.text('ECU: ' + st.icamStatus.state + camLabel + ' (' + st.icamStatus.ecu + ', ' + st.icamStatus.via + ') | ' + Math.round(speed) + ' km/h', 54, topY + 105, 16, t.text);
                 cv.text('ICAM: ' + (st.icamStatus.icamErr || st.icamStatus.icamLink || '-') + '  |  XV: ' + (st.icamStatus.xvErr || st.icamStatus.xvLink || '-'),
                     54, topY + 127, 14, (st.icamStatus.icamLink === 'ok' || st.icamStatus.xvLink === 'ok') ? GO : WARN);
 
@@ -739,13 +893,15 @@ mgu.run({
                         cv.text(ln.slice(0, 74), 54, scanY + 78 + idx * 23, 14, idx === blines.length - 1 ? '#ffffff' : t.text);
                     });
                 } else {
-                    cv.text('ZRZUT DIAGNOSTYCZNY KLATEK + OSTATNI OCR', 54, scanY + 30, 17, t.dim, { font: 'bold' });
-                    cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zapisane zrzuty: ' + st.capturedCount + '  (Kliknij dolny przycisk / kafelek)'),
-                        54, scanY + 64, 21, st.capturing ? CRIT : GO, { font: 'bold' });
-                    cv.text('Folder: ' + st.captureDir, 54, scanY + 94, 16, t.dim);
-                    cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 122, 15, st.lastError ? WARN : t.dim);
-                    cv.text('Ostatni OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']',
-                        54, scanY + 152, 18, M_CYAN, { font: 'bold' });
+                    const confPct = st.lastOcrConf > 0 ? (' (' + Math.round(st.lastOcrConf * 100) + '%)') : '';
+                    cv.text('SILNIK ALPR/OCR (C++ CLAHE + NEURAL EU/PL)', 54, scanY + 30, 17, t.dim, { font: 'bold' });
+                    cv.text('Ostatni OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']' + confPct,
+                        54, scanY + 66, 25, st.lastScannedPlate && st.lastScannedPlate !== '--' ? GO : M_CYAN, { font: 'bold' });
+                    cv.text('Przebiegi ALPR: ' + st.ocrRuns + '  |  Odczyty tablic: ' + st.ocrHits + '  |  Audio: ' + (st.lastAudioStatus || 'gotowy'),
+                        54, scanY + 98, 16, t.text);
+                    cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zrzuty PNG: ' + st.capturedCount + ' w ' + st.captureDir),
+                        54, scanY + 126, 15, st.capturing ? CRIT : t.dim);
+                    cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 153, 15, st.lastError ? WARN : t.dim);
                 }
 
                 // Right panel: active alert or ready card
@@ -768,9 +924,9 @@ mgu.run({
                 } else {
                     cv.roundRect(rx + 22, topY + 62, rw - 44, 240, 10, withAlpha(GO, 0.10));
                     cv.strokeRoundRect(rx + 22, topY + 62, rw - 44, 240, 10, 1.5, withAlpha(GO, 0.5));
-                    cv.text('GOTOWY DO TESTU W AUCIE', rx + rw / 2, topY + 148, 28, GO, { align: 'center', font: 'bold' });
-                    cv.text('Etap 1 zbiera zrzuty 1280x480 / 640x480 i tagi SEI.', rx + rw / 2, topY + 194, 19, t.dim, { align: 'center' });
-                    cv.text('OCR na zywo w C++ dojdzie w Etapie 2.', rx + rw / 2, topY + 226, 18, M_CYAN, { align: 'center' });
+                    cv.text('GOTOWY - SKANER ALPR/OCR AKTYWNY', rx + rw / 2, topY + 148, 26, GO, { align: 'center', font: 'bold' });
+                    cv.text('Tryb P+T automatycznie przelacza Przod <-> Tyl (1280x480).', rx + rw / 2, topY + 194, 19, t.dim, { align: 'center' });
+                    cv.text('Kazda odczytana tablica pojawia sie w polu "Ostatni OCR".', rx + rw / 2, topY + 226, 18, M_CYAN, { align: 'center' });
                 }
 
                 cv.text('BEZPIECZENSTWO I REGULY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
@@ -779,44 +935,84 @@ mgu.run({
                 cv.text('- Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
 
+            function drawPlateBoxOverlay(cv, slotData, drawX, drawY, boxCol, liveOcrState) {
+                if (!slotData || !slotData.pgm || !slotData.pgm.meta) return;
+                const m = slotData.pgm.meta;
+                const liveFresh = liveOcrState && liveOcrState.box && (Date.now() - liveOcrState.at < 2600);
+                const box = liveFresh ? liveOcrState.box : m.box;
+                const plate = liveFresh ? liveOcrState.plate : m.ocr;
+                if (!box || box.w <= 0 || box.h <= 0) return;
+
+                const cropX = m.cropX || 0;
+                const cropY = m.cropY || 0;
+                const cropW = m.cropW || m.srcW || 1280;
+                const cropH = m.cropH || m.srcH || 480;
+                const relX0 = (box.x - cropX) * slotData.dstW / cropW;
+                const relY0 = (box.y - cropY) * slotData.dstH / cropH;
+                const relX1 = (box.x + box.w - cropX) * slotData.dstW / cropW;
+                const relY1 = (box.y + box.h - cropY) * slotData.dstH / cropH;
+
+                const cx0 = Math.max(0, Math.min(slotData.dstW - 2, relX0));
+                const cy0 = Math.max(0, Math.min(slotData.dstH - 2, relY0));
+                const cx1 = Math.max(cx0 + 4, Math.min(slotData.dstW, relX1));
+                const cy1 = Math.max(cy0 + 4, Math.min(slotData.dstH, relY1));
+                if (relX1 <= 0 || relY1 <= 0 || relX0 >= slotData.dstW || relY0 >= slotData.dstH) return;
+
+                const bx = drawX + Math.round(cx0);
+                const by = drawY + Math.round(cy0);
+                const bw = Math.max(8, Math.round(cx1 - cx0));
+                const bh = Math.max(6, Math.round(cy1 - cy0));
+                cv.strokeRoundRect(bx, by, bw, bh, 3, 2, boxCol);
+                if (plate) {
+                    const lx = bx;
+                    const ly = (by >= drawY + 22) ? (by - 20) : (by + bh + 4);
+                    const lw = Math.max(76, Math.min(140, plate.length * 11 + 14));
+                    cv.roundRect(lx, ly, lw, 18, 4, withAlpha('#000000', 0.78));
+                    cv.text(plate, lx + 6, ly + 14, 13, boxCol, { font: 'bold' });
+                }
+            }
+
             function renderTab_Preview(cv, t, isDemo, speed) {
                 const topY = 48;
                 const leftW = 964;
                 const h = 456;
                 const st = svc.state;
                 const camMode = settings.get('cameraMode') || 'front_rear';
-                const pMeta = previewData && previewData.pgm && previewData.pgm.meta ? previewData.pgm.meta : null;
+                const dualMode = camMode === 'front_rear';
+                const mainSlot = dualMode ? (slots.front.data || slots.rear.data) : slots.single.data;
+                const pMeta = mainSlot && mainSlot.pgm && mainSlot.pgm.meta ? mainSlot.pgm.meta : null;
 
-                G.panel(cv, t, 16, topY, leftW, h, 'PODGLAD KLATKI Y (GRAYSCALE)');
+                G.panel(cv, t, 16, topY, leftW, h,
+                    dualMode ? 'PODGLAD PRZOD + TYL (AUTO 1<->2 1280x480)' : ('PODGLAD KLATKI Y (' + (previewZoom ? 'ZOOM 1:1 CENTRUM' : 'CALY KADR') + ')'));
 
                 // Status badge & frame info strip above image
                 let badgeTxt = 'OCZEKUJE';
                 let badgeCol = WARN;
                 if (previewPaused) {
-                    badgeTxt = 'PAUZA - KLATKA ZAMROZONA';
+                    badgeTxt = 'PAUZA - ZAMROZONA';
                     badgeCol = CRIT;
-                } else if (st.daemonConnected && previewData && !previewData.isDemo) {
-                    badgeTxt = 'NA ZYWO (~1 s)';
+                } else if (st.daemonConnected && mainSlot && !mainSlot.isDemo) {
+                    badgeTxt = previewZoom ? 'LIVE ZOOM 1:1' : 'NA ZYWO';
                     badgeCol = GO;
                 } else if (!st.daemonConnected && isDemo) {
-                    badgeTxt = 'DEMO SYMULACJA';
+                    badgeTxt = previewZoom ? 'DEMO ZOOM 1:1' : 'DEMO SYMULACJA';
                     badgeCol = M_CYAN;
                 }
-                cv.roundRect(36, topY + 46, 250, 24, 6, withAlpha(badgeCol, 0.22));
-                cv.strokeRoundRect(36, topY + 46, 250, 24, 6, 1, badgeCol);
-                cv.text(badgeTxt, 161, topY + 63, 14, badgeCol, { align: 'center', font: 'bold' });
+                cv.roundRect(36, topY + 46, 200, 24, 6, withAlpha(badgeCol, 0.22));
+                cv.strokeRoundRect(36, topY + 46, 200, 24, 6, 1, badgeCol);
+                cv.text(badgeTxt, 136, topY + 63, 13, badgeCol, { align: 'center', font: 'bold' });
 
-                const frameSeq = previewData ? previewData.seq : 0;
+                const frameSeq = mainSlot ? mainSlot.seq : 0;
                 const srcW = (pMeta && pMeta.srcW) || st.streamWidth || st.spsWidth || 0;
                 const srcH = (pMeta && pMeta.srcH) || st.streamHeight || st.spsHeight || 0;
-                const prevW = previewData ? previewData.pgm.width : st.previewW;
-                const prevH = previewData ? previewData.pgm.height : st.previewH;
-                const headMeta = previewData
-                    ? ('Klatka #' + frameSeq + ' | ' + (srcW || '?') + 'x' + (srcH || '?') + ' -> ' + prevW + 'x' + prevH + ' | ' + fmtTime(previewData.at))
+                const prevW = mainSlot ? mainSlot.pgm.width : st.previewW;
+                const prevH = mainSlot ? mainSlot.pgm.height : st.previewH;
+                const headMeta = mainSlot
+                    ? ('#' + frameSeq + ' | ' + (srcW || '?') + 'x' + (srcH || '?') + ' -> ' + prevW + 'x' + prevH + (previewZoom ? ' [1:1]' : '') + ' | OCR: ' + (st.lastScannedPlate || '--'))
                     : 'Brak zdekodowanej klatki (otworz w trakcie jazdy lub w trybie DEMO)';
-                cv.text(headMeta, 298, topY + 63, 15, t.text);
+                cv.text(headMeta.slice(0, 68), 246, topY + 63, 15, t.text);
 
-                // Frame viewport (exact 8:3 slot 920x332 centered)
+                // Frame viewport (920x332)
                 const frameX = 38;
                 const frameY = topY + 76;
                 const frameW = 920;
@@ -824,47 +1020,82 @@ mgu.run({
                 cv.roundRect(frameX, frameY, frameW, frameH, 6, '#05080c');
                 cv.strokeRoundRect(frameX, frameY, frameW, frameH, 6, 1.5, previewPaused ? WARN : withAlpha(M_CYAN, 0.55));
 
-                if (previewLayer && previewData) {
-                    const drawX = frameX + Math.round((frameW - previewData.dstW) / 2);
-                    const drawY = frameY + Math.round((frameH - previewData.dstH) / 2);
-                    cv.blit(previewLayer, drawX, drawY);
-                    cv.strokeRoundRect(drawX, drawY, previewData.dstW, previewData.dstH, 2, 1, withAlpha('#ffffff', 0.25));
-                    // 50% centerline ticks outside top/bottom edges to spot side-by-side split halves immediately
-                    const midX = drawX + Math.round(previewData.dstW / 2);
-                    cv.fillRect(midX - 1, Math.max(frameY, drawY - 6), 2, 6, WARN);
-                    cv.fillRect(midX - 1, drawY + previewData.dstH, 2, 6, WARN);
+                if (!st.daemonConnected && !isDemo && !slots.single.data && !slots.front.data && !slots.rear.data) {
+                    cv.text('DAEMON plate-guard-daemon NIEPOLACZONY', frameX + frameW / 2, frameY + 95, 18, WARN, { align: 'center', font: 'bold' });
+                    cv.text('binarka: ' + (st.daemonBinExists ? 'TAK' : 'NIE') + '  |  socket: ' + (st.daemonSockExists ? 'TAK' : 'NIE'),
+                        frameX + frameW / 2, frameY + 130, 16, st.daemonBinExists ? M_CYAN : CRIT, { align: 'center', font: 'bold' });
+                    const blines = (st.bootLogLines && st.bootLogLines.length) ? st.bootLogLines.slice(-4) : [];
+                    blines.forEach((ln, idx) => {
+                        cv.text(ln.slice(0, 82), frameX + 26, frameY + 178 + idx * 28, 15, t.text);
+                    });
+                } else if (dualMode) {
+                    const drawDualSlot = (slName, sx, title, errTxt, liveOcrState) => {
+                        const sw = 446;
+                        const sh = 240;
+                        const sy = frameY + 46;
+                        const activeThis = (st.activeCam === slName);
+                        const sl = slots[slName];
+
+                        cv.text(title + (activeThis ? ' [AKTYWNA]' : ''), sx + 6, frameY + 30, 15,
+                            activeThis ? GO : t.dim, { font: 'bold' });
+                        cv.roundRect(sx, sy, sw, sh, 4, '#080c12');
+                        cv.strokeRoundRect(sx, sy, sw, sh, 4, activeThis ? 2 : 1, activeThis ? GO : withAlpha('#ffffff', 0.22));
+
+                        if (sl.layer && sl.data) {
+                            const dx = sx + Math.round((sw - sl.data.dstW) / 2);
+                            const dy = sy + Math.round((sh - sl.data.dstH) / 2);
+                            cv.blit(sl.layer, dx, dy);
+                            drawPlateBoxOverlay(cv, sl.data, dx, dy, GO, liveOcrState);
+                            const slOcr = (liveOcrState && (Date.now() - liveOcrState.at < 5000))
+                                ? (liveOcrState.plate + ' (' + Math.round((liveOcrState.conf || 0) * 100) + '%)')
+                                : (sl.data.pgm.meta && sl.data.pgm.meta.ocr ? sl.data.pgm.meta.ocr : '--');
+                            cv.text('Klatka #' + sl.data.seq + ' | OCR: ' + slOcr, sx + 8, frameY + 312, 14, slOcr !== '--' ? GO : t.dim);
+                        } else {
+                            cv.text(errTxt || ('Oczekuje na przelaczenie ' + title + '...'), sx + sw / 2, sy + sh / 2, 14, WARN, { align: 'center' });
+                        }
+                    };
+                    drawDualSlot('front', frameX + 8, 'KAMERA PRZOD (p1)', st.frontPreviewErr, st.frontOcr);
+                    drawDualSlot('rear', frameX + 466, 'KAMERA TYL (p2)', st.rearPreviewErr, st.rearOcr);
+                } else if (slots.single.layer && slots.single.data) {
+                    const sd = slots.single.data;
+                    const drawX = frameX + Math.round((frameW - sd.dstW) / 2);
+                    const drawY = frameY + Math.round((frameH - sd.dstH) / 2);
+                    cv.blit(slots.single.layer, drawX, drawY);
+                    cv.strokeRoundRect(drawX, drawY, sd.dstW, sd.dstH, 2, 1, withAlpha('#ffffff', 0.25));
+                    const liveOcr = (camMode === 'rear_only') ? st.rearOcr : st.frontOcr;
+                    drawPlateBoxOverlay(cv, sd, drawX, drawY, GO, liveOcr);
+                    if (camMode === 'all_cams') {
+                        const midX = drawX + Math.round(sd.dstW / 2);
+                        cv.fillRect(midX - 1, Math.max(frameY, drawY - 6), 2, 6, WARN);
+                        cv.fillRect(midX - 1, drawY + sd.dstH, 2, 6, WARN);
+                    }
                 } else {
                     const msg = st.daemonConnected
                         ? (st.avbUp ? (st.previewReadErr || 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...') : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS')
-                        : 'DAEMON plate-guard-daemon NIEPOLACZONY';
-                    cv.text(msg.slice(0, 72), frameX + frameW / 2, frameY + 95, 18, WARN, { align: 'center', font: 'bold' });
-                    if (st.daemonConnected && st.previewReadErr) {
-                        cv.text('Sciezka: ' + (st.previewPath || '-'), frameX + frameW / 2, frameY + 132, 15, t.dim, { align: 'center' });
-                    }
-                    if (!st.daemonConnected) {
-                        cv.text('binarka: ' + (st.daemonBinExists ? 'TAK' : 'NIE') + '  |  socket: ' + (st.daemonSockExists ? 'TAK' : 'NIE'),
-                            frameX + frameW / 2, frameY + 130, 16, st.daemonBinExists ? M_CYAN : CRIT, { align: 'center', font: 'bold' });
-                        const blines = (st.bootLogLines && st.bootLogLines.length) ? st.bootLogLines.slice(-4) : [];
-                        blines.forEach((ln, idx) => {
-                            cv.text(ln.slice(0, 82), frameX + 26, frameY + 178 + idx * 28, 15, t.text);
-                        });
-                    }
+                        : 'OCZEKIWANIE NA OBRAZ DEMO...';
+                    cv.text(msg.slice(0, 72), frameX + frameW / 2, frameY + 120, 18, WARN, { align: 'center', font: 'bold' });
                 }
 
-                // Bottom action buttons (work via touch & iDrive controller on MGU GPU path; BTN_ACTION works everywhere)
+                // Bottom action buttons (5 compact buttons across x=38..958)
                 const btnY = topY + 415;
                 const btnH = 34;
-                const modeShort = camMode === 'front_only' ? 'Tryb: Przod' : (camMode === 'rear_only' ? 'Tryb: Tyl' : 'Tryb: P+T (p5)');
-                G.button(cv, t, 38, btnY, 185, btnH, 'Zlap klatke', () => { triggerPreviewSnapshot(); render(); }, {
+                const modeShort = camMode === 'front_only'
+                    ? 'Tryb: Przod'
+                    : (camMode === 'rear_only' ? 'Tryb: Tyl' : (camMode === 'all_cams' ? 'Tryb: 4x(p7)' : 'Tryb: P+T'));
+                const zoomShort = previewZoom ? 'Skala: Zoom 1:1' : 'Skala: Caly kadr';
+                G.button(cv, t, 38, btnY, 124, btnH, 'Zlap', () => { triggerPreviewSnapshot(); render(); }, {
                     key: 'pg_snap', primary: !previewPaused
                 });
-                G.button(cv, t, 235, btnY, 215, btnH, previewPaused ? 'Wznow na zywo' : 'Pauza (zdjecie)', () => { togglePreviewPause(); render(); }, {
+                G.button(cv, t, 170, btnY, 150, btnH, previewPaused ? 'Wznow' : 'Pauza', () => { togglePreviewPause(); render(); }, {
                     key: 'pg_pause', primary: previewPaused, color: previewPaused ? WARN : M_CYAN
                 });
-                G.button(cv, t, 462, btnY, 235, btnH, modeShort, () => { cycleCameraMode(); render(); }, {
+                G.button(cv, t, 328, btnY, 186, btnH, modeShort, () => { cycleCameraMode(); render(); }, {
                     key: 'pg_mode', color: M_CYAN
                 });
-                G.button(cv, t, 709, btnY, 249, btnH, st.capturing ? 'Zapis PNG...' : 'Zrzut 6 PNG', () => {
+                G.button(cv, t, 522, btnY, 212, btnH, zoomShort, () => { togglePreviewZoom(); render(); }, {
+                    key: 'pg_zoom', primary: previewZoom, color: previewZoom ? GO : M_CYAN
+                });
+                G.button(cv, t, 742, btnY, 216, btnH, st.capturing ? 'Zapis PNG...' : 'Zrzut 6 PNG', () => {
                     if (st.daemonConnected) svc.requestCapture(6);
                     render();
                 }, { key: 'pg_png6', busy: st.capturing });
@@ -924,7 +1155,11 @@ mgu.run({
                 let verdictCol = M_CYAN;
 
                 if (srcW > 0 && srcH > 0) {
-                    if (perspKeys.length >= 2) {
+                    if (camMode === 'front_rear') {
+                        verdict = 'PRZELACZANIE PRZOD <-> TYL (1<->2)';
+                        verdictSub = 'Aktywna: ' + String(st.activeCam || 'front').toUpperCase() + ' | ' + resStr + ' | P:' + st.frontFrames + ' T:' + st.rearFrames;
+                        verdictCol = GO;
+                    } else if (perspKeys.length >= 2) {
                         verdict = 'NAPRZEMIENNE KLATKI (' + perspKeys.join('/') + ')';
                         verdictSub = 'Rozne perspektywy w SEI | ' + resStr + ' | split=' + splitRatio.toFixed(1);
                         verdictCol = GO;
@@ -944,7 +1179,8 @@ mgu.run({
                 }
                 cv.roundRect(rx + 20, topY + 360, rw - 40, 84, 8, withAlpha(verdictCol, 0.14));
                 cv.strokeRoundRect(rx + 20, topY + 360, rw - 40, 84, 8, 1.5, verdictCol);
-                cv.text('ANALIZA UKLADU (' + camMode + '):', rx + 36, topY + 385, 14, t.dim, { font: 'bold' });
+                cv.text('OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + '] (' + st.ocrHits + '/' + st.ocrRuns + ')',
+                    rx + 36, topY + 385, 14, M_CYAN, { font: 'bold' });
                 cv.text(verdict, rx + 36, topY + 412, 18, verdictCol, { font: 'bold' });
                 cv.text(verdictSub.slice(0, 56), rx + 36, topY + 436, 14, t.text);
             }
@@ -995,7 +1231,9 @@ mgu.run({
 
                 G.panel(cv, t, 810, topY, 774, h, 'USTAWIENIA DETEKCJI I ALERTOW');
                 const camMode = settings.get('cameraMode') || 'front_rear';
-                const camTxt = camMode === 'front_only' ? 'Tylko Przod (1280x480)' : (camMode === 'rear_only' ? 'Tylko Tyl (1280x480)' : 'Przod + Tyl (persp 5)');
+                const camTxt = camMode === 'front_only'
+                    ? 'Tylko Przod (1280x480, p1)'
+                    : (camMode === 'rear_only' ? 'Tylko Tyl (1280x480, p2)' : (camMode === 'all_cams' ? '4 kamery (p7)' : 'Przod + Tyl (auto 1<->2)'));
                 const items = [
                     ['Tryb kamer', camTxt],
                     ['Dopasowanie OCR', (settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B)' : 'Tylko dokladne'],
@@ -1028,6 +1266,9 @@ mgu.run({
                     const isDemo = settings.get('demo') === 'on' ||
                         (settings.get('demo') === 'auto' && d.demo && !car.carPresent() && !hasRealContext);
                     const speed = G.isNum(d.speed) ? d.speed : (isDemo ? 54 : 0);
+                    if (svc.state.daemonConnected && G.isNum(d.speed)) {
+                        svc.updateSpeed(d.speed);
+                    }
 
                     if (isDemo && !svc.state.daemonConnected && Date.now() - lastDemoTick > 4500) {
                         lastDemoTick = Date.now();

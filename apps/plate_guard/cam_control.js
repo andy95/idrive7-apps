@@ -15,7 +15,8 @@
 var VIEWS = {
     front_rear: 5,
     front_only: 1,
-    rear_only: 2
+    rear_only: 2,
+    all_cams: 7
 };
 
 var CAM_WIRE = {
@@ -117,10 +118,28 @@ function CameraController(opts) {
     this.connecting = false;
     this.lastConnectAt = 0;
     this.useWireNumbers = false;
+    this.cycleIntervalMs = Number(opts.cycleIntervalMs) || 1800;
+    this.settleMs = Number(opts.settleMs) || 350;
+    this.cycleCam = this.mode === 'rear_only' ? 'rear' : 'front';
+    this.activeCam = this.mode === 'rear_only' ? 'rear' : (this.mode === 'all_cams' ? 'all' : 'front');
+    this.lastSwitchAt = 0;
+    this.switchPending = false;
+    this.cycleCount = 0;
 }
 
 CameraController.prototype.wantPerspective = function () {
-    return VIEWS[this.mode] || 5;
+    if (this.mode === 'front_only') return VIEWS.front_only;
+    if (this.mode === 'rear_only') return VIEWS.rear_only;
+    if (this.mode === 'all_cams') return VIEWS.all_cams;
+    if (this.mode === 'front_rear') return this.cycleCam === 'rear' ? VIEWS.rear_only : VIEWS.front_only;
+    return VIEWS[this.mode] || VIEWS.front_only;
+};
+
+CameraController.prototype.wantCamera = function () {
+    if (this.mode === 'front_only') return 'front';
+    if (this.mode === 'rear_only') return 'rear';
+    if (this.mode === 'all_cams') return 'all';
+    return this.cycleCam === 'rear' ? 'rear' : 'front';
 };
 
 CameraController.prototype.setMode = function (mode) {
@@ -128,6 +147,11 @@ CameraController.prototype.setMode = function (mode) {
     this.mode = mode;
     this.icamTries = 0;
     this.xvTries = 0;
+    this.cycleCam = mode === 'rear_only' ? 'rear' : 'front';
+    this.activeCam = this.wantCamera();
+    this.lastSwitchAt = 0;
+    this.switchPending = true;
+    this._notify();
     if (this.enabled && !this.stopped) this.tick();
 };
 
@@ -147,6 +171,9 @@ CameraController.prototype.status = function () {
         state: this.stateText,
         ecu: this.ecuText,
         mode: this.mode,
+        activeCam: this.activeCam,
+        switchPending: !!this.switchPending,
+        cycleCount: this.cycleCount,
         perspective: this.wantPerspective(),
         via: this.useXv ? 'XView3D' : 'ICAM2Proxy',
         icamLink: this.link.icam,
@@ -397,7 +424,17 @@ CameraController.prototype.tick = function () {
     var ensureConn = retryDue ? self._connectMissing() : Promise.resolve();
 
     self.busy = true;
+    var nowMs = self.now();
+    if (!self.useXv && self.mode === 'front_rear' && self.stateText === 'ACTIVE' &&
+        self.lastSwitchAt > 0 && (nowMs - self.lastSwitchAt >= self.cycleIntervalMs)) {
+        self.cycleCam = self.cycleCam === 'front' ? 'rear' : 'front';
+        self.activeCam = self.cycleCam;
+        self.cycleCount++;
+        self.lastSwitchAt = nowMs;
+        self.switchPending = true;
+    }
     var want = self.wantPerspective();
+    self.activeCam = self.wantCamera();
 
     return ensureConn.then(function () {
         if (!self.px.icam && !self.px.xv) {
@@ -411,12 +448,14 @@ CameraController.prototype.tick = function () {
 
             if (isNotReady(s)) {
                 self.stateText = 'ECU_INIT';
+                self.switchPending = true;
                 self._schedule(3000);
                 return null;
             }
 
             if (isFactoryView(s)) {
                 self.stateText = 'YIELDING_PARKING';
+                self.switchPending = true;
                 return self._releaseIcam().then(function () {
                     self.xvOwned = false;
                     self._schedule(2000);
@@ -425,15 +464,26 @@ CameraController.prototype.tick = function () {
 
             // Check if requested perspective is already active
             var activePersp = isDrActive(s) ? Number(s.perspective) : -1;
-            var okPersp = (want === 5 && (activePersp === 5 || activePersp === 6 || activePersp === 9 || activePersp === 10 || activePersp === 7))
-                || (want === 1 && activePersp === 1)
+            var okPersp = (want === 1 && activePersp === 1)
                 || (want === 2 && activePersp === 2)
+                || (want === 7 && (activePersp === 7 || activePersp === 9 || activePersp === 10 || activePersp === 5 || activePersp === 6))
+                || (want === 5 && (activePersp === 5 || activePersp === 6 || activePersp === 9 || activePersp === 10 || activePersp === 7))
                 || (self.useXv && (activePersp === 7 || activePersp === 9 || activePersp === 10 || activePersp === 5 || activePersp === 6));
 
             if (okPersp) {
+                var checkNow = self.now();
+                if (self.lastSwitchAt === 0) self.lastSwitchAt = checkNow;
+                var sinceSwitch = checkNow - self.lastSwitchAt;
+                self.switchPending = sinceSwitch < self.settleMs;
                 self.stateText = 'ACTIVE';
                 self.icamTries = 0;
-                self._schedule(5000);
+                if (self.switchPending) {
+                    self._schedule(Math.max(120, self.settleMs - sinceSwitch + 20));
+                } else if (!self.useXv && self.mode === 'front_rear') {
+                    self._schedule(Math.max(250, self.cycleIntervalMs - sinceSwitch));
+                } else {
+                    self._schedule(5000);
+                }
                 return null;
             }
 
@@ -445,8 +495,11 @@ CameraController.prototype.tick = function () {
                 } else {
                     self.icamTries++;
                     self.stateText = 'REQUESTING_ICAM';
+                    self.switchPending = true;
+                    self.lastSwitchAt = self.now();
+                    self._notify();
                     return self._requestIcamView(want).then(function () {
-                        self._schedule(3000);
+                        self._schedule(self.mode === 'front_rear' ? Math.max(250, self.settleMs) : 1500);
                     }, function (e) {
                         self.linkErr.icam = 'req err: ' + shortErr(e);
                         self.log('cam_control: ICAM request failed: ' + shortErr(e));
@@ -462,8 +515,11 @@ CameraController.prototype.tick = function () {
                 self.xvOwned = true;
                 self.xvTries++;
                 var xvApp = (self.xvTries % 2 === 0) ? 'DR_STANDBY' : 'DR_ACTIVE';
-                var xvPersp = (want === 5) ? 7 : want;
+                var xvPersp = (want === 5 || want === 7) ? 7 : want;
                 self.stateText = 'REQUESTING_XVIEW3D';
+                self.switchPending = true;
+                self.lastSwitchAt = self.now();
+                self._notify();
                 return self._xvRequest({ application: xvApp, mode: 'MODE_MOSAIK', perspective: xvPersp }).then(function () {
                     self._schedule(3000);
                 }, function (e) {

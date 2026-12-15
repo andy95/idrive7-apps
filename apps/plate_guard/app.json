@@ -2,7 +2,7 @@
   "id": "plate_guard",
   "title": "Plate Guard",
   "description": "Offline skaner tablic rejestracyjnych (ALPR/OCR) z kamer przod/tyl dla BMW iDrive 7 z lokalna baza nieoznakowanych radiowozow",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "vendor": "custom",
   "loggingId": "OAA5",
   "mguHmi": ["ID7"],
@@ -10,7 +10,7 @@
   "requires": {
     "idrive7-renderd": "2.1.7",
     "mgu-inputgate": "1.0.0",
-    "plate-guard-daemon": "0.2.4"
+    "plate-guard-daemon": "0.3.0"
   },
   "iconGlyph": "plate_guard",
   "signals": {
@@ -100,9 +100,10 @@
       "type": "choice",
       "default": "front_rear",
       "options": [
-        ["front_rear", "Przod + Tyl (persp 5)"],
-        ["front_only", "Tylko Przod (1280x480, persp 1)"],
-        ["rear_only", "Tylko Tyl (1280x480, persp 2)"]
+        ["front_rear", "Przod + Tyl (auto 1<->2, 1280x480)"],
+        ["front_only", "Tylko Przod (1280x480, p1)"],
+        ["rear_only", "Tylko Tyl (1280x480, p2)"],
+        ["all_cams", "Wszystkie 4 kamery (p7)"]
       ]
     },
     {

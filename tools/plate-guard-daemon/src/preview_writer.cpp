@@ -77,44 +77,69 @@ bool writeYPreviewPgm(const std::string &path,
                       uint32_t *outW,
                       uint32_t *outH,
                       double *outSplitRatio,
-                      std::string *err) {
+                      std::string *err,
+                      const PreviewExtra &extra) {
     if (path.empty() || !srcW || !srcH || !yPlane || !yPitch || !maxW || !maxH) {
         if (err) *err = "invalid preview parameters";
         return false;
     }
 
-    double sx = static_cast<double>(maxW) / static_cast<double>(srcW);
-    double sy = static_cast<double>(maxH) / static_cast<double>(srcH);
-    double scale = std::min(1.0, std::min(sx, sy));
-    uint32_t pw = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(srcW * scale)));
-    uint32_t ph = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(srcH * scale)));
+    uint32_t pw = 0;
+    uint32_t ph = 0;
+    uint32_t cropX = 0;
+    uint32_t cropY = 0;
+    uint32_t cropW = srcW;
+    uint32_t cropH = srcH;
+    std::vector<uint8_t> buf;
 
-    std::vector<uint8_t> buf(static_cast<size_t>(pw) * ph);
-    const uint32_t stepX = std::max<uint32_t>(1, (srcW / pw) / 3);
-    const uint32_t stepY = std::max<uint32_t>(1, (srcH / ph) / 3);
+    if (extra.zoom1to1) {
+        // 1:1 unscaled center crop directly from full-res Y plane (preserves crisp edges for visual plate inspection)
+        pw = std::min(srcW, maxW);
+        ph = std::min(srcH, maxH);
+        cropW = pw;
+        cropH = ph;
+        cropX = (srcW > pw) ? ((srcW - pw) / 2) : 0;
+        cropY = (srcH > ph) ? ((srcH - ph) / 2) : 0;
+        buf.resize(static_cast<size_t>(pw) * ph);
+        for (uint32_t dy = 0; dy < ph; dy++) {
+            const uint8_t *row = yPlane + static_cast<size_t>(cropY + dy) * yPitch + cropX;
+            uint8_t *dst = buf.data() + static_cast<size_t>(dy) * pw;
+            std::copy(row, row + pw, dst);
+        }
+    } else {
+        double sx = static_cast<double>(maxW) / static_cast<double>(srcW);
+        double sy = static_cast<double>(maxH) / static_cast<double>(srcH);
+        double scale = std::min(1.0, std::min(sx, sy));
+        pw = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(srcW * scale)));
+        ph = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(srcH * scale)));
 
-    for (uint32_t dy = 0; dy < ph; dy++) {
-        uint32_t sy0 = static_cast<uint32_t>((static_cast<uint64_t>(dy) * srcH) / ph);
-        uint32_t sy1 = static_cast<uint32_t>((static_cast<uint64_t>(dy + 1) * srcH) / ph);
-        if (sy1 <= sy0) sy1 = std::min(srcH, sy0 + 1);
-        for (uint32_t dx = 0; dx < pw; dx++) {
-            uint32_t sx0 = static_cast<uint32_t>((static_cast<uint64_t>(dx) * srcW) / pw);
-            uint32_t sx1 = static_cast<uint32_t>((static_cast<uint64_t>(dx + 1) * srcW) / pw);
-            if (sx1 <= sx0) sx1 = std::min(srcW, sx0 + 1);
-            uint32_t sum = 0;
-            uint32_t cnt = 0;
-            for (uint32_t y = sy0; y < sy1; y += stepY) {
-                const uint8_t *row = yPlane + static_cast<size_t>(y) * yPitch;
-                for (uint32_t x = sx0; x < sx1; x += stepX) {
-                    sum += row[x];
-                    cnt++;
+        buf.resize(static_cast<size_t>(pw) * ph);
+        const uint32_t stepX = std::max<uint32_t>(1, (srcW / pw) / 3);
+        const uint32_t stepY = std::max<uint32_t>(1, (srcH / ph) / 3);
+
+        for (uint32_t dy = 0; dy < ph; dy++) {
+            uint32_t sy0 = static_cast<uint32_t>((static_cast<uint64_t>(dy) * srcH) / ph);
+            uint32_t sy1 = static_cast<uint32_t>((static_cast<uint64_t>(dy + 1) * srcH) / ph);
+            if (sy1 <= sy0) sy1 = std::min(srcH, sy0 + 1);
+            for (uint32_t dx = 0; dx < pw; dx++) {
+                uint32_t sx0 = static_cast<uint32_t>((static_cast<uint64_t>(dx) * srcW) / pw);
+                uint32_t sx1 = static_cast<uint32_t>((static_cast<uint64_t>(dx + 1) * srcW) / pw);
+                if (sx1 <= sx0) sx1 = std::min(srcW, sx0 + 1);
+                uint32_t sum = 0;
+                uint32_t cnt = 0;
+                for (uint32_t y = sy0; y < sy1; y += stepY) {
+                    const uint8_t *row = yPlane + static_cast<size_t>(y) * yPitch;
+                    for (uint32_t x = sx0; x < sx1; x += stepX) {
+                        sum += row[x];
+                        cnt++;
+                    }
                 }
+                buf[static_cast<size_t>(dy) * pw + dx] = static_cast<uint8_t>(cnt ? (sum / cnt) : 0);
             }
-            buf[static_cast<size_t>(dy) * pw + dx] = static_cast<uint8_t>(cnt ? (sum / cnt) : 0);
         }
     }
 
-    double splitRatio = computeSplitRatio(buf, pw, ph);
+    double splitRatio = extra.zoom1to1 ? 1.0 : computeSplitRatio(buf, pw, ph);
     if (outW) *outW = pw;
     if (outH) *outH = ph;
     if (outSplitRatio) *outSplitRatio = splitRatio;
@@ -127,14 +152,27 @@ bool writeYPreviewPgm(const std::string &path,
         return false;
     }
 
-    char header[512];
+    char boxPart[96] = "-";
+    if (extra.hasBox && extra.boxW > 0 && extra.boxH > 0) {
+        std::snprintf(boxPart, sizeof(boxPart), "%u,%u,%u,%u",
+                      extra.boxX, extra.boxY, extra.boxW, extra.boxH);
+    }
+
+    char header[640];
     int hlen = std::snprintf(
         header, sizeof(header),
-        "P5\n# seq=%llu src=%ux%u fps=%.2f app=%d persp=%d mode=%s split=%.2f sei=%s\n%u %u\n255\n",
+        "P5\n# seq=%llu src=%ux%u crop=%u,%u,%u,%u fps=%.2f app=%d persp=%d mode=%s cam=%s zoom=%d split=%.2f box=%s ocr=%s conf=%.2f sei=%s\n%u %u\n255\n",
         static_cast<unsigned long long>(seq),
-        srcW, srcH, fps, seiApp, seiPersp,
+        srcW, srcH,
+        cropX, cropY, cropW, cropH,
+        fps, seiApp, seiPersp,
         cleanCommentToken(modeTag).c_str(),
+        cleanCommentToken(extra.camTag).c_str(),
+        extra.zoom1to1 ? 1 : 0,
         splitRatio,
+        boxPart,
+        cleanCommentToken(extra.ocrPlate).c_str(),
+        extra.ocrConf,
         cleanCommentToken(seiHex).c_str(),
         pw, ph
     );

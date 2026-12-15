@@ -1,8 +1,12 @@
+#include "../src/alpr_detector.hpp"
+#include "../src/alpr_preproc.hpp"
 #include "../src/diag_capture.hpp"
 #include "../src/h264_meta.hpp"
+#include "../src/pl_ocr_model.hpp"
 #include "../src/png_writer.hpp"
 #include "../src/preview_writer.hpp"
 #include "../src/rtp_h264.hpp"
+#include "eu_plate_glyphs.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -142,7 +146,88 @@ void testPreviewPgm() {
     std::fclose(f);
     assert(n > 30);
     assert(buf[0] == 'P' && buf[1] == '5');
-    std::printf("  testPreviewPgm: OK (%ux%u split=%.2f)\n", pw, ph, splitRatio);
+
+    // Also test 1:1 center zoom crop + box metadata
+    pg::PreviewExtra extra;
+    extra.camTag = "front";
+    extra.zoom1to1 = true;
+    extra.hasBox = true;
+    extra.boxX = 560; extra.boxY = 210; extra.boxW = 160; extra.boxH = 40;
+    extra.ocrPlate = "WA3911L";
+    extra.ocrConf = 0.89;
+    const std::string zoomPath = "/tmp/pg-unit-preview-zoom.pgm";
+    uint32_t zw = 0, zh = 0;
+    assert(pg::writeYPreviewPgm(zoomPath, w, h, y.data(), w, 240, 90, 8, 29.8, 51, 1, "aabbcc", "front_only",
+                                &zw, &zh, nullptr, &err, extra));
+    assert(zw == 240 && zh == 90);
+    FILE *fz = std::fopen(zoomPath.c_str(), "rb");
+    assert(fz != nullptr);
+    char zbuf[512] = {};
+    size_t zn = std::fread(zbuf, 1, sizeof(zbuf) - 1, fz);
+    std::fclose(fz);
+    assert(zn > 50);
+    std::string hdr(zbuf, zn);
+    assert(hdr.find("zoom=1") != std::string::npos);
+    assert(hdr.find("cam=front") != std::string::npos);
+    assert(hdr.find("crop=520,195,240,90") != std::string::npos);
+    assert(hdr.find("box=560,210,160,40") != std::string::npos);
+    assert(hdr.find("ocr=WA3911L") != std::string::npos);
+
+    std::printf("  testPreviewPgm: OK (%ux%u split=%.2f + zoom=1)\n", pw, ph, splitRatio);
+}
+
+void testAlprEndToEndPolishPlates() {
+    assert(pg::alprIntervalMsForSpeed(5.0) == 330);
+    assert(pg::alprIntervalMsForSpeed(45.0) == 250);
+    assert(pg::alprIntervalMsForSpeed(95.0) == 200);
+
+    // Scenario A: Daytime 1280x480 scene with real EU/PL plates on car bumper
+    struct Case { const char *plate; int px; int py; int pw; int ph; uint8_t bg; uint8_t ink; float glare; };
+    const Case cases[] = {
+        { "WA3911L", 540, 250, 196, 44, 236, 22, 0.0f },
+        { "BI1888E", 520, 265, 176, 40, 225, 25, 15.0f },
+        { "PO8042X", 480, 235, 168, 38, 175, 32, 42.0f }, // garage low light + headlight glare ramp
+        { "WX1001T", 610, 278, 154, 35, 245, 58, -35.0f } // bright overexposed plate with slight contrast drop
+    };
+
+    const uint32_t W = 1280, H = 480;
+    for (const auto &tc : cases) {
+        std::vector<uint8_t> frame(static_cast<size_t>(W) * H, 48);
+        // Add road sky & car silhouette background clutter (must not confuse detector)
+        for (uint32_t y = 0; y < H; y++) {
+            uint8_t base = (y < 75) ? 165 : (y < 140 ? 78 : static_cast<uint8_t>(42 + (y - 140) / 8));
+            std::fill(frame.begin() + y * W, frame.begin() + (y + 1) * W, base);
+        }
+        // Car bumper dark block behind plate
+        for (int y = tc.py - 28; y < tc.py + tc.ph + 24; y++) {
+            for (int x = tc.px - 60; x < tc.px + tc.pw + 60; x++) {
+                if (x >= 0 && x < static_cast<int>(W) && y >= 0 && y < static_cast<int>(H)) {
+                    frame[static_cast<size_t>(y) * W + x] = 36;
+                }
+            }
+        }
+        pgtest::stampPlateIntoFrame(frame, W, H, tc.px, tc.py, tc.pw, tc.ph,
+                                    tc.plate, tc.bg, tc.ink, tc.glare);
+
+        pg::PlateDetection det;
+        bool ok = pg::runAlprOnFrame(W, H, frame.data(), W, "front_rear", &det);
+        assert(ok);
+        std::printf("  testAlpr[%s] -> read=%s conf=%.2f box=(%u,%u %ux%u)\n",
+                    tc.plate, det.plate.c_str(), det.confidence, det.x, det.y, det.w, det.h);
+        assert(det.plate == tc.plate);
+        assert(det.w >= 40 && det.h >= 12);
+    }
+
+    // Scenario B: Repeating fence pickets background must NOT emit a fake plate
+    std::vector<uint8_t> noiseFrame(static_cast<size_t>(W) * H, 180);
+    for (uint32_t y = 120; y < 320; y++) {
+        for (uint32_t x = 200; x < 900; x++) {
+            noiseFrame[static_cast<size_t>(y) * W + x] = ((x / 10) % 2 == 0) ? 40 : 215;
+        }
+    }
+    pg::PlateDetection falseDet;
+    assert(!pg::runAlprOnFrame(W, H, noiseFrame.data(), W, "front_only", &falseDet));
+    std::printf("  testAlprFalsePositiveRejection: OK\n");
 }
 
 } // namespace
@@ -153,6 +238,7 @@ int main() {
     testG30IcamSei();
     testDiagCaptureAndPng();
     testPreviewPgm();
+    testAlprEndToEndPolishPlates();
     std::printf("All plate-guard-daemon C++ unit tests passed.\n");
     return 0;
 }

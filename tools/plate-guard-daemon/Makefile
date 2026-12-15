@@ -5,10 +5,12 @@ TEST_LDFLAGS ?= -static-libstdc++ -static-libgcc -pthread -ldl
 
 SRCS = src/main.cpp src/rtp_h264.cpp src/h264_meta.cpp src/avb_source.cpp \
        src/msdk_decoder.cpp src/png_writer.cpp src/diag_capture.cpp \
-       src/preview_writer.cpp src/ipc_server.cpp
+       src/preview_writer.cpp src/ipc_server.cpp \
+       src/alpr_preproc.cpp src/alpr_detector.cpp src/pl_ocr_model.cpp
 
 TEST_SRCS = test/test_daemon.cpp src/rtp_h264.cpp src/h264_meta.cpp \
-            src/png_writer.cpp src/diag_capture.cpp src/preview_writer.cpp
+            src/png_writer.cpp src/diag_capture.cpp src/preview_writer.cpp \
+            src/alpr_preproc.cpp src/alpr_detector.cpp src/pl_ocr_model.cpp
 
 all: build/plate-guard-daemon
 

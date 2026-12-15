@@ -4,7 +4,18 @@
 
 namespace pg {
 
-// Downscale an NV12 Y plane to a grayscale PGM (P5) preview file (atomically written).
+struct PreviewExtra {
+    std::string camTag = "front";
+    bool zoom1to1 = false;
+    bool hasBox = false;
+    uint32_t boxX = 0;
+    uint32_t boxY = 0;
+    uint32_t boxW = 0;
+    uint32_t boxH = 0;
+    std::string ocrPlate;
+    double ocrConf = 0.0;
+};
+
 bool writeYPreviewPgm(const std::string &path,
                       uint32_t srcW,
                       uint32_t srcH,
@@ -21,6 +32,7 @@ bool writeYPreviewPgm(const std::string &path,
                       uint32_t *outW,
                       uint32_t *outH,
                       double *outSplitRatio,
-                      std::string *err);
+                      std::string *err,
+                      const PreviewExtra &extra = PreviewExtra{});
 
 } // namespace pg

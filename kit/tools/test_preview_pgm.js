@@ -10,7 +10,7 @@ for (var y = 0; y < 4; y++) {
     }
 }
 var header = Buffer.from(
-    'P5\n# seq=12 src=1280x480 fps=29.80 app=51 persp=5 mode=front_rear split=18.50 sei=0513aabb\n8 4\n255\n',
+    'P5\n# seq=12 src=1280x480 crop=520,195,240,90 fps=29.80 app=51 persp=5 mode=front_rear cam=rear zoom=1 split=18.50 box=540,250,196,44 ocr=WA3911L conf=0.91 sei=0513aabb\n8 4\n255\n',
     'utf8'
 );
 var parsed = pv.parsePgmBuffer(Buffer.concat([header, pixels]));
@@ -20,6 +20,12 @@ assert.strictEqual(parsed.height, 4);
 assert.strictEqual(parsed.meta.seq, 12);
 assert.strictEqual(parsed.meta.srcW, 1280);
 assert.strictEqual(parsed.meta.srcH, 480);
+assert.strictEqual(parsed.meta.cropX, 520);
+assert.strictEqual(parsed.meta.cropW, 240);
+assert.strictEqual(parsed.meta.cam, 'rear');
+assert.strictEqual(parsed.meta.zoom, true);
+assert(parsed.meta.box && parsed.meta.box.x === 540 && parsed.meta.box.w === 196);
+assert.strictEqual(parsed.meta.ocr, 'WA3911L');
 assert.strictEqual(parsed.meta.persp, 5);
 assert.strictEqual(parsed.meta.splitRatio, 18.5);
 assert.strictEqual(parsed.meta.sei, '0513aabb');
@@ -42,10 +48,13 @@ assert.strictEqual(calls[1].w, 40);
 // 3. Reject truncated PGM buffer safely
 assert.strictEqual(pv.parsePgmBuffer(Buffer.concat([header, pixels.slice(0, 10)])), null);
 
-// 4. Demo generator produces valid 240x90 frame
-var demo = pv.buildDemoPreview('front_rear', 3);
+// 4. Demo generator produces valid 240x90 frame with zoom & box support
+var demo = pv.buildDemoPreview('front_rear', 3, { cam: 'front', zoom: true });
 assert.strictEqual(demo.width, 240);
 assert.strictEqual(demo.height, 90);
 assert.strictEqual(demo.pixels.length, 240 * 90);
+assert.strictEqual(demo.meta.cam, 'front');
+assert.strictEqual(demo.meta.zoom, true);
+assert(demo.meta.box && demo.meta.box.w === 160);
 
 console.log('test_preview_pgm.js: ALL PASSED');

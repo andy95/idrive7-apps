@@ -46,17 +46,38 @@ var builders = {
     }
 };
 
+var simNow = 10000;
 var ctrl = new cc.CameraController({
     someipBuilders: builders,
     cameraMode: 'front_rear',
+    cycleIntervalMs: 1800,
+    settleMs: 350,
+    now: function () { return simNow; },
     setTimer: function () { return { id: 1 }; },
     clearTimer: function () {}
 });
 
 ctrl.start().then(function () {
     assert.strictEqual(ctrl.status().state, 'REQUESTING_ICAM');
+    assert.strictEqual(ctrl.status().activeCam, 'front');
     assert.strictEqual(calls[0][0], 'attach');
-    assert.strictEqual(calls[1][1], 5);
+    assert.strictEqual(calls[1][1], 1); // Starts on perspective 1 (front) in P+T mode
+
+    // ECU confirms perspective 1; settles after settleMs then cycles to perspective 2 (rear)
+    ecuState = { application: 'DR_ACTIVE', mode: 'MODE_MOSAIK', perspective: 1 };
+    simNow += 400;
+    return ctrl.tick();
+}).then(function () {
+    assert.strictEqual(ctrl.status().state, 'ACTIVE');
+    assert.strictEqual(ctrl.status().switchPending, false);
+    assert.strictEqual(ctrl.status().activeCam, 'front');
+
+    simNow += 1850;
+    return ctrl.tick();
+}).then(function () {
+    assert.strictEqual(ctrl.status().activeCam, 'rear');
+    assert.strictEqual(ctrl.status().state, 'REQUESTING_ICAM');
+    assert.strictEqual(calls[calls.length - 1][1], 2); // Cycled to rear (p2)
 
     // Parking view appears -> must yield & detach immediately!
     ecuState = { application: 'TOPREARVIEW', mode: 'BIRDSEYE_VIEW', perspective: 1 };

@@ -1,3 +1,5 @@
+#include "alpr_detector.hpp"
+#include "alpr_preproc.hpp"
 #include "avb_source.hpp"
 #include "diag_capture.hpp"
 #include "h264_meta.hpp"
@@ -99,15 +101,70 @@ struct RuntimeStats {
     uint64_t decodeErrors = 0;
     std::string lastError;
     std::string cameraMode = "front_rear";
+    std::string requestedCam = "front";
+    std::string lastPreviewCam;
+    bool switchPending = false;
+    int speedKmh = 0;
     std::string previewPath = "/run/plate-guard/preview.pgm";
+    std::string frontPreviewPath = "/run/plate-guard/preview_front.pgm";
+    std::string rearPreviewPath = "/run/plate-guard/preview_rear.pgm";
     bool previewEnabled = false;
+    bool previewZoom1to1 = false;
     bool snapshotPending = false;
     uint32_t previewIntervalMs = 900;
     uint64_t previewSeq = 0;
+    uint64_t frontPreviewSeq = 0;
+    uint64_t rearPreviewSeq = 0;
     uint32_t previewW = 0;
     uint32_t previewH = 0;
     double previewSplitRatio = 1.0;
+
+    struct CamOcrState {
+        std::string plate;
+        double conf = 0.0;
+        uint32_t x = 0, y = 0, w = 0, h = 0;
+        std::chrono::steady_clock::time_point at{};
+        bool hasRecent(std::chrono::steady_clock::time_point now) const {
+            return !plate.empty() && w > 0 && h > 0 &&
+                   std::chrono::duration_cast<std::chrono::milliseconds>(now - at).count() < 2500;
+        }
+    };
+    CamOcrState frontOcr;
+    CamOcrState rearOcr;
+    CamOcrState otherOcr;
+    std::string lastOcrPlate;
+    std::string lastOcrCam;
+    double lastOcrConf = 0.0;
+    uint64_t ocrRuns = 0;
+    uint64_t ocrHits = 0;
 };
+
+std::string deriveSiblingPath(const std::string &basePath, const std::string &filename) {
+    auto slash = basePath.rfind('/');
+    if (slash == std::string::npos) return filename;
+    return basePath.substr(0, slash + 1) + filename;
+}
+
+std::string resolveFrameCam(const RuntimeStats &st) {
+    if (st.cameraMode == "front_only") return "front";
+    if (st.cameraMode == "rear_only") return "rear";
+    if (st.cameraMode == "all_cams") return "all";
+    // On G30 in front_rear mode we toggle ICAM 1 <-> 2; SEI persp may report 1/2/6 or fixed 50.
+    if (st.lastPersp == 1) return "front";
+    if (st.lastPersp == 2 || st.lastPersp == 6) return "rear";
+    return st.requestedCam == "rear" ? "rear" : "front";
+}
+
+std::string buildOcrJson(const pg::PlateDetection &det, const std::string &cam, int speedKmh) {
+    std::ostringstream oss;
+    oss << "{\"type\":\"ocr\""
+        << ",\"plate\":\"" << jsonEscape(det.plate) << "\""
+        << ",\"camera\":\"" << jsonEscape(cam) << "\""
+        << ",\"conf\":" << det.confidence
+        << ",\"speedKmh\":" << speedKmh
+        << ",\"box\":{\"x\":" << det.x << ",\"y\":" << det.y << ",\"w\":" << det.w << ",\"h\":" << det.h << "}}";
+    return oss.str();
+}
 
 std::string buildStatusJson(const RuntimeStats &st,
                             const pg::RtpStats &rtp,
@@ -118,6 +175,8 @@ std::string buildStatusJson(const RuntimeStats &st,
         << ",\"msdkUp\":" << (st.msdkUp ? "true" : "false")
         << ",\"cameraState\":\"" << (rtp.accessUnits > 0 ? "RECEIVING" : (st.avbUp ? "WAITING_STREAM" : "AVB_UNAVAILABLE")) << "\""
         << ",\"cameraMode\":\"" << jsonEscape(st.cameraMode) << "\""
+        << ",\"activeCam\":\"" << jsonEscape(resolveFrameCam(st)) << "\""
+        << ",\"switchPending\":" << (st.switchPending ? "true" : "false")
         << ",\"width\":" << (st.decW ? st.decW : st.spsW)
         << ",\"height\":" << (st.decH ? st.decH : st.spsH)
         << ",\"spsWidth\":" << st.spsW
@@ -140,10 +199,20 @@ std::string buildStatusJson(const RuntimeStats &st,
         << ",\"captureDir\":\"" << jsonEscape(diag.dir()) << "\""
         << ",\"capturedCount\":" << diag.history().size()
         << ",\"previewSeq\":" << st.previewSeq
+        << ",\"frontPreviewSeq\":" << st.frontPreviewSeq
+        << ",\"rearPreviewSeq\":" << st.rearPreviewSeq
+        << ",\"previewZoom\":" << (st.previewZoom1to1 ? "true" : "false")
         << ",\"previewW\":" << st.previewW
         << ",\"previewH\":" << st.previewH
         << ",\"previewPath\":\"" << jsonEscape(st.previewPath) << "\""
+        << ",\"frontPreviewPath\":\"" << jsonEscape(st.frontPreviewPath) << "\""
+        << ",\"rearPreviewPath\":\"" << jsonEscape(st.rearPreviewPath) << "\""
         << ",\"previewSplitRatio\":" << st.previewSplitRatio
+        << ",\"ocrRuns\":" << st.ocrRuns
+        << ",\"ocrHits\":" << st.ocrHits
+        << ",\"lastOcrPlate\":\"" << jsonEscape(st.lastOcrPlate) << "\""
+        << ",\"lastOcrCam\":\"" << jsonEscape(st.lastOcrCam) << "\""
+        << ",\"lastOcrConf\":" << st.lastOcrConf
         << ",\"perspCounts\":{";
     bool first = true;
     for (const auto &kv : st.perspCounts) {
@@ -215,6 +284,8 @@ int main(int argc, char **argv) {
     pg::AvbSource avb;
     RuntimeStats stats;
     stats.previewPath = previewPath;
+    stats.frontPreviewPath = deriveSiblingPath(previewPath, "preview_front.pgm");
+    stats.rearPreviewPath = deriveSiblingPath(previewPath, "preview_rear.pgm");
     std::string avbErr;
     auto startAvb = [&]() {
         stats.avbUp = avb.start(streamRole, [&](const uint8_t *data, size_t len) {
@@ -250,6 +321,8 @@ int main(int argc, char **argv) {
     auto lastAvbRetry = std::chrono::steady_clock::now();
     auto lastStatusBroadcast = std::chrono::steady_clock::now();
     auto lastPreviewExport = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto lastAlprRun = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto switchSettleUntil = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     auto fpsWindowStart = std::chrono::steady_clock::now();
     uint64_t fpsFrames = 0;
 
@@ -267,8 +340,25 @@ int main(int argc, char **argv) {
             } else if (op == "mode") {
                 std::string mode = extractJsonString(cmd, "cameraMode");
                 if (!mode.empty()) stats.cameraMode = mode;
+            } else if (op == "activeCam") {
+                std::string cam = extractJsonString(cmd, "camera");
+                bool pend = extractJsonBool(cmd, "pending", false);
+                if (!cam.empty() && cam != stats.requestedCam) {
+                    stats.requestedCam = cam;
+                    switchSettleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(320);
+                } else if (pend && !stats.switchPending) {
+                    switchSettleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+                }
+                stats.switchPending = pend;
+            } else if (op == "speed") {
+                stats.speedKmh = std::max(0, extractJsonInt(cmd, "kmh", stats.speedKmh));
             } else if (op == "preview") {
                 stats.previewEnabled = extractJsonBool(cmd, "enabled", stats.previewEnabled);
+                bool nextZoom = extractJsonBool(cmd, "zoom", stats.previewZoom1to1);
+                if (nextZoom != stats.previewZoom1to1) {
+                    stats.previewZoom1to1 = nextZoom;
+                    stats.snapshotPending = true;
+                }
                 int iv = extractJsonInt(cmd, "intervalMs", static_cast<int>(stats.previewIntervalMs));
                 if (iv >= 350 && iv <= 5000) stats.previewIntervalMs = static_cast<uint32_t>(iv);
             } else if (op == "snapshot") {
@@ -323,14 +413,13 @@ int main(int argc, char **argv) {
                 if (stats.msdkUp && !au.damaged) {
                     std::string err;
                     bool ok = decoder.decodeAccessUnit(au.annexB.data(), au.annexB.size(), [&](const pg::DecodedFrame &df) {
+                        auto fNow = std::chrono::steady_clock::now();
                         stats.decodedFrames++;
-                        if (stats.lastPersp == 1 || stats.lastPersp == 5) {
-                            stats.frontFrames++;
-                        } else if (stats.lastPersp == 2 || stats.lastPersp == 6) {
-                            stats.rearFrames++;
-                        } else {
-                            stats.otherCamFrames++;
-                        }
+                        const std::string frameCam = resolveFrameCam(stats);
+                        if (frameCam == "front") stats.frontFrames++;
+                        else if (frameCam == "rear") stats.rearFrames++;
+                        else stats.otherCamFrames++;
+
                         stats.decW = df.width;
                         stats.decH = df.height;
                         if (diag.active()) {
@@ -340,25 +429,88 @@ int main(int argc, char **argv) {
                                 df.uvPlane, df.uvPitch,
                                 stats.fps, stats.lastApp, stats.lastPersp, stats.lastSeiHex);
                         }
-                        auto pNow = std::chrono::steady_clock::now();
-                        auto pMs = std::chrono::duration_cast<std::chrono::milliseconds>(pNow - lastPreviewExport).count();
+
+                        // Offline EU/PL ALPR/OCR at speed-adaptive cadence (skipping brief switch settle window)
+                        const uint32_t alprInterval = pg::alprIntervalMsForSpeed(stats.speedKmh);
+                        auto alprElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(fNow - lastAlprRun).count();
+                        bool settled = !stats.switchPending && fNow >= switchSettleUntil;
+                        if (settled && alprElapsedMs >= static_cast<long>(alprInterval)) {
+                            lastAlprRun = fNow;
+                            stats.ocrRuns++;
+                            pg::PlateDetection det;
+                            if (pg::runAlprOnFrame(df.width, df.height, df.yPlane, df.yPitch, stats.cameraMode, &det)) {
+                                stats.ocrHits++;
+                                stats.lastOcrPlate = det.plate;
+                                stats.lastOcrCam = frameCam;
+                                stats.lastOcrConf = det.confidence;
+                                RuntimeStats::CamOcrState &camOcr =
+                                    (frameCam == "rear") ? stats.rearOcr :
+                                    (frameCam == "front" ? stats.frontOcr : stats.otherOcr);
+                                camOcr.plate = det.plate;
+                                camOcr.conf = det.confidence;
+                                camOcr.x = det.x;
+                                camOcr.y = det.y;
+                                camOcr.w = det.w;
+                                camOcr.h = det.h;
+                                camOcr.at = fNow;
+                                ipc.broadcast(buildOcrJson(det, frameCam, stats.speedKmh));
+                            }
+                        }
+
+                        auto pMs = std::chrono::duration_cast<std::chrono::milliseconds>(fNow - lastPreviewExport).count();
+                        bool camFirstFrame = settled && (frameCam != stats.lastPreviewCam);
                         if (stats.previewSeq == 0 || stats.snapshotPending ||
-                            (stats.previewEnabled && pMs >= static_cast<long>(stats.previewIntervalMs))) {
+                            (stats.previewEnabled && (camFirstFrame || pMs >= static_cast<long>(stats.previewIntervalMs)))) {
                             uint64_t nextSeq = stats.previewSeq + 1;
                             uint32_t pw = 0, ph = 0;
                             double splitRatio = 1.0;
                             std::string pErr;
+
+                            const RuntimeStats::CamOcrState &camOcr =
+                                (frameCam == "rear") ? stats.rearOcr :
+                                (frameCam == "front" ? stats.frontOcr : stats.otherOcr);
+                            pg::PreviewExtra extra;
+                            extra.camTag = frameCam;
+                            extra.zoom1to1 = stats.previewZoom1to1;
+                            if (camOcr.hasRecent(fNow)) {
+                                extra.hasBox = true;
+                                extra.boxX = camOcr.x;
+                                extra.boxY = camOcr.y;
+                                extra.boxW = camOcr.w;
+                                extra.boxH = camOcr.h;
+                                extra.ocrPlate = camOcr.plate;
+                                extra.ocrConf = camOcr.conf;
+                            }
+                            const uint32_t targetMaxW = 240;
+                            const uint32_t targetMaxH = stats.previewZoom1to1 ? 90 : 120;
+
                             if (pg::writeYPreviewPgm(
                                     stats.previewPath,
                                     df.width, df.height, df.yPlane, df.yPitch,
-                                    240, 120, nextSeq, stats.fps, stats.lastApp, stats.lastPersp,
-                                    stats.lastSeiHex, stats.cameraMode, &pw, &ph, &splitRatio, &pErr)) {
+                                    targetMaxW, targetMaxH, nextSeq, stats.fps, stats.lastApp, stats.lastPersp,
+                                    stats.lastSeiHex, stats.cameraMode, &pw, &ph, &splitRatio, &pErr, extra)) {
                                 stats.previewSeq = nextSeq;
                                 stats.previewW = pw;
                                 stats.previewH = ph;
                                 stats.previewSplitRatio = splitRatio;
+                                stats.lastPreviewCam = frameCam;
                                 stats.snapshotPending = false;
-                                lastPreviewExport = pNow;
+                                lastPreviewExport = fNow;
+
+                                // Also update per-camera preview file so dual P+T view stays populated
+                                if (frameCam == "front" || frameCam == "rear") {
+                                    const std::string &camPath = (frameCam == "rear") ? stats.rearPreviewPath : stats.frontPreviewPath;
+                                    uint64_t camSeq = (frameCam == "rear") ? (stats.rearPreviewSeq + 1) : (stats.frontPreviewSeq + 1);
+                                    std::string cErr;
+                                    if (pg::writeYPreviewPgm(
+                                            camPath,
+                                            df.width, df.height, df.yPlane, df.yPitch,
+                                            targetMaxW, targetMaxH, camSeq, stats.fps, stats.lastApp, stats.lastPersp,
+                                            stats.lastSeiHex, stats.cameraMode, nullptr, nullptr, nullptr, &cErr, extra)) {
+                                        if (frameCam == "rear") stats.rearPreviewSeq = camSeq;
+                                        else stats.frontPreviewSeq = camSeq;
+                                    }
+                                }
                             } else if (!pErr.empty()) {
                                 stats.lastError = pErr;
                                 std::fprintf(stderr, "[pg-daemon] preview write failed: %s\n", pErr.c_str());

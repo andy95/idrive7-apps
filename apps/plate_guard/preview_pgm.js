@@ -12,11 +12,20 @@ function parseMetaComment(line) {
         seq: 0,
         srcW: 0,
         srcH: 0,
+        cropX: 0,
+        cropY: 0,
+        cropW: 0,
+        cropH: 0,
         fps: 0,
         app: -1,
         persp: -1,
         mode: '',
+        cam: '',
+        zoom: false,
         splitRatio: 1.0,
+        box: null,
+        ocr: '',
+        conf: 0,
         sei: ''
     };
     const parts = line.replace(/^#\s*/, '').trim().split(/\s+/);
@@ -29,14 +38,40 @@ function parseMetaComment(line) {
         else if (k === 'src') {
             const m = /^(\d+)x(\d+)$/.exec(v);
             if (m) { meta.srcW = Number(m[1]) || 0; meta.srcH = Number(m[2]) || 0; }
+        } else if (k === 'crop') {
+            const m = /^(\d+),(\d+),(\d+),(\d+)$/.exec(v);
+            if (m) {
+                meta.cropX = Number(m[1]) || 0;
+                meta.cropY = Number(m[2]) || 0;
+                meta.cropW = Number(m[3]) || 0;
+                meta.cropH = Number(m[4]) || 0;
+            }
         } else if (k === 'fps') meta.fps = Number(v) || 0;
         else if (k === 'app') meta.app = Number(v);
         else if (k === 'persp') meta.persp = Number(v);
         else if (k === 'mode') meta.mode = v === '-' ? '' : v;
+        else if (k === 'cam') meta.cam = v === '-' ? '' : v;
+        else if (k === 'zoom') meta.zoom = v === '1' || v === 'true';
         else if (k === 'split') meta.splitRatio = Number(v) || 1.0;
+        else if (k === 'box') {
+            const m = /^(\d+),(\d+),(\d+),(\d+)$/.exec(v);
+            if (m) {
+                meta.box = {
+                    x: Number(m[1]) || 0,
+                    y: Number(m[2]) || 0,
+                    w: Number(m[3]) || 0,
+                    h: Number(m[4]) || 0
+                };
+            }
+        } else if (k === 'ocr') meta.ocr = v === '-' ? '' : v;
+        else if (k === 'conf') meta.conf = Number(v) || 0;
         else if (k === 'sei') meta.sei = v === '-' ? '' : v;
     }
     return meta;
+}
+
+function emptyMeta() {
+    return parseMetaComment('');
 }
 
 /**
@@ -49,7 +84,7 @@ function parsePgmBuffer(buf) {
 
     let pos = 2;
     const n = buf.length;
-    const meta = { seq: 0, srcW: 0, srcH: 0, fps: 0, app: -1, persp: -1, mode: '', splitRatio: 1.0, sei: '' };
+    const meta = emptyMeta();
     const tokens = [];
 
     while (pos < n && tokens.length < 3) {
@@ -136,52 +171,69 @@ function drawPgmRle(cv, pgm, dstW, dstH) {
 /**
  * Generate a synthetic grayscale test frame (for DEMO mode when daemon/cameras are offline).
  */
-function buildDemoPreview(cameraMode, step) {
-    const sw = cameraMode === 'front_only' || cameraMode === 'rear_only' ? 240 : 240;
+function buildDemoPreview(cameraMode, step, opts) {
+    opts = opts || {};
+    const sw = 240;
     const sh = 90;
     const pixels = Buffer.alloc(sw * sh);
-    const isRear = cameraMode === 'rear_only' || (cameraMode === 'front_rear' && (step % 2 === 1));
+    const forcedCam = opts.cam === 'rear' ? true : (opts.cam === 'front' ? false : null);
+    const isRear = forcedCam !== null
+        ? forcedCam
+        : (cameraMode === 'rear_only' || (cameraMode === 'front_rear' && (step % 2 === 1)));
+    const zoom = !!opts.zoom;
 
-    for (let y = 0; y < sh; y++) {
-        for (let x = 0; x < sw; x++) {
-            let val = 28;
-            if (y < 28) {
-                // Sky gradient
-                val = 145 - Math.round(y * 1.4);
-            } else if (y < 40) {
-                // Horizon trees / buildings
-                val = 58 + (((x * 7 + step * 3) % 19) > 9 ? 14 : -8);
-            } else {
-                // Asphalt road perspective
-                val = 46 + Math.round((y - 40) * 0.65);
-                const centerDist = Math.abs(x - 120);
-                const halfLane = 22 + (y - 40) * 1.65;
-                if (Math.abs(centerDist - halfLane) < 2.2) val = 175;
-                if (centerDist < 1.5 && ((y + step * 4) % 14) < 7) val = 195;
+    if (zoom) {
+        // 1:1 zoomed plate view centered around simulated vehicle plate
+        for (let y = 0; y < sh; y++) {
+            for (let x = 0; x < sw; x++) {
+                let v = isRear ? 64 : 50;
+                if (y >= 24 && y <= 66 && x >= 38 && x <= 202) {
+                    v = 238; // crisp bright plate rectangle
+                    if (x < 56) v = 86; // EU strip
+                    const relX = x - 62;
+                    if (y >= 32 && y <= 58 && relX >= 0 && (relX % 19) < 9 && relX < 134) v = 24;
+                }
+                pixels[y * sw + x] = v;
             }
-            pixels[y * sw + x] = Math.max(0, Math.min(255, val));
+        }
+    } else {
+        for (let y = 0; y < sh; y++) {
+            for (let x = 0; x < sw; x++) {
+                let val = 28;
+                if (y < 28) {
+                    val = 145 - Math.round(y * 1.4);
+                } else if (y < 40) {
+                    val = 58 + (((x * 7 + step * 3) % 19) > 9 ? 14 : -8);
+                } else {
+                    val = 46 + Math.round((y - 40) * 0.65);
+                    const centerDist = Math.abs(x - 120);
+                    const halfLane = 22 + (y - 40) * 1.65;
+                    if (Math.abs(centerDist - halfLane) < 2.2) val = 175;
+                    if (centerDist < 1.5 && ((y + step * 4) % 14) < 7) val = 195;
+                }
+                pixels[y * sw + x] = Math.max(0, Math.min(255, val));
+            }
+        }
+
+        const vx0 = 90, vx1 = 150, vy0 = 28, vy1 = 68;
+        for (let y = vy0; y < vy1; y++) {
+            for (let x = vx0; x < vx1; x++) {
+                let v = isRear ? 74 : 52;
+                if (y >= 31 && y <= 43 && x >= 97 && x <= 143) v = 26;
+                if (y >= 46 && y <= 52 && ((x >= 93 && x <= 103) || (x >= 137 && x <= 147))) v = 220;
+                if (y >= 54 && y <= 61 && x >= 108 && x <= 132) v = 242;
+                pixels[y * sw + x] = v;
+            }
+        }
+        const charXs = [110, 114, 118, 121, 124, 127, 130];
+        for (const cx of charXs) {
+            if (cx < sw && 56 < sh && 59 < sh) {
+                for (let py = 56; py <= 59; py++) pixels[py * sw + cx] = 30;
+            }
         }
     }
 
-    // Silhouette of vehicle ahead/behind with white license plate rectangle
-    const vx0 = 90, vx1 = 150, vy0 = 28, vy1 = 68;
-    for (let y = vy0; y < vy1; y++) {
-        for (let x = vx0; x < vx1; x++) {
-            let v = isRear ? 74 : 52;
-            if (y >= 31 && y <= 43 && x >= 97 && x <= 143) v = 26; // windshield/rear glass
-            if (y >= 46 && y <= 52 && ((x >= 93 && x <= 103) || (x >= 137 && x <= 147))) v = 220; // lamps
-            if (y >= 54 && y <= 61 && x >= 108 && x <= 132) v = 242; // bright EU plate region
-            pixels[y * sw + x] = v;
-        }
-    }
-    // Simulated characters inside the plate box
-    const charXs = [110, 114, 118, 121, 124, 127, 130];
-    for (const cx of charXs) {
-        if (cx < sw && 56 < sh && 59 < sh) {
-            for (let py = 56; py <= 59; py++) pixels[py * sw + cx] = 30;
-        }
-    }
-
+    const demoPlate = isRear ? 'PO8042X' : 'WA4821K';
     return {
         width: sw,
         height: sh,
@@ -191,11 +243,20 @@ function buildDemoPreview(cameraMode, step) {
             seq: step + 1,
             srcW: 1280,
             srcH: 480,
+            cropX: zoom ? 520 : 0,
+            cropY: zoom ? 195 : 0,
+            cropW: zoom ? 240 : 1280,
+            cropH: zoom ? 90 : 480,
             fps: 29.8,
             app: 51,
-            persp: isRear ? 2 : (cameraMode === 'front_only' ? 1 : 5),
+            persp: isRear ? 2 : 1,
             mode: cameraMode || 'front_rear',
+            cam: isRear ? 'rear' : 'front',
+            zoom: zoom,
             splitRatio: 1.04,
+            box: { x: 560, y: 286, w: 160, h: 42 },
+            ocr: demoPlate,
+            conf: 0.91,
             sei: isRear ? 'demo_rear_frame' : 'demo_front_frame'
         }
     };
