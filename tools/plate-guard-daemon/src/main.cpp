@@ -135,9 +135,43 @@ struct RuntimeStats {
     std::string lastOcrPlate;
     std::string lastOcrCam;
     double lastOcrConf = 0.0;
+    std::chrono::steady_clock::time_point lastConfirmedOcrAt{};
+    bool alprReady = false;
     uint64_t ocrRuns = 0;
+    uint64_t detHits = 0;
     uint64_t ocrHits = 0;
+    uint64_t detRejected = 0;
+    uint64_t ocrRejected = 0;
+    std::string modelsDir;
 };
+
+std::string deriveDefaultModelsDir(const char *argv0) {
+    if (argv0) {
+        std::string s(argv0);
+        auto slash = s.rfind('/');
+        if (slash != std::string::npos) {
+            return s.substr(0, slash) + "/models";
+        }
+    }
+    return "/var/opt/plate-guard-daemon/current/models";
+}
+
+bool dirHasModels(const std::string &dir) {
+    if (dir.empty()) return false;
+    std::string p = dir + (dir.back() == '/' ? "" : "/") + "yolo_v9_t_384.ncnn.param";
+    return access(p.c_str(), R_OK) == 0;
+}
+
+std::string resolveModelsDir(const std::string &explicitDir, const char *argv0) {
+    if (!explicitDir.empty() && dirHasModels(explicitDir)) return explicitDir;
+    std::string exeRel = deriveDefaultModelsDir(argv0);
+    if (dirHasModels(exeRel)) return exeRel;
+    if (dirHasModels("/var/opt/plate-guard-daemon/current/models")) {
+        return "/var/opt/plate-guard-daemon/current/models";
+    }
+    if (dirHasModels("prebuilt/models")) return "prebuilt/models";
+    return explicitDir.empty() ? "/var/opt/plate-guard-daemon/current/models" : explicitDir;
+}
 
 std::string deriveSiblingPath(const std::string &basePath, const std::string &filename) {
     auto slash = basePath.rfind('/');
@@ -160,7 +194,8 @@ std::string buildOcrJson(const pg::PlateDetection &det, const std::string &cam, 
     oss << "{\"type\":\"ocr\""
         << ",\"plate\":\"" << jsonEscape(det.plate) << "\""
         << ",\"camera\":\"" << jsonEscape(cam) << "\""
-        << ",\"conf\":" << det.confidence
+        << ",\"conf\":" << det.ocrMinCharConf
+        << ",\"detScore\":" << det.detScore
         << ",\"speedKmh\":" << speedKmh
         << ",\"box\":{\"x\":" << det.x << ",\"y\":" << det.y << ",\"w\":" << det.w << ",\"h\":" << det.h << "}}";
     return oss.str();
@@ -208,8 +243,12 @@ std::string buildStatusJson(const RuntimeStats &st,
         << ",\"frontPreviewPath\":\"" << jsonEscape(st.frontPreviewPath) << "\""
         << ",\"rearPreviewPath\":\"" << jsonEscape(st.rearPreviewPath) << "\""
         << ",\"previewSplitRatio\":" << st.previewSplitRatio
+        << ",\"alprReady\":" << (st.alprReady ? "true" : "false")
         << ",\"ocrRuns\":" << st.ocrRuns
+        << ",\"detHits\":" << st.detHits
         << ",\"ocrHits\":" << st.ocrHits
+        << ",\"detRejected\":" << st.detRejected
+        << ",\"ocrRejected\":" << st.ocrRejected
         << ",\"lastOcrPlate\":\"" << jsonEscape(st.lastOcrPlate) << "\""
         << ",\"lastOcrCam\":\"" << jsonEscape(st.lastOcrCam) << "\""
         << ",\"lastOcrConf\":" << st.lastOcrConf
@@ -231,6 +270,7 @@ int main(int argc, char **argv) {
     std::string socketPath = "/run/plate-guard/ctl.sock";
     std::string captureDir = "/var/opt/plate-guard/captures";
     std::string previewPath = "/run/plate-guard/preview.pgm";
+    std::string modelsDirArg;
     bool selfTest = false;
 
     for (int i = 1; i < argc; i++) {
@@ -239,20 +279,28 @@ int main(int argc, char **argv) {
         else if (a == "--socket" && i + 1 < argc) socketPath = argv[++i];
         else if (a == "--capture-dir" && i + 1 < argc) captureDir = argv[++i];
         else if (a == "--preview-path" && i + 1 < argc) previewPath = argv[++i];
+        else if (a == "--models-dir" && i + 1 < argc) modelsDirArg = argv[++i];
         else if (a == "--self-test") selfTest = true;
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: plate-guard-daemon [--stream ROLE] [--socket PATH] [--capture-dir DIR] [--preview-path FILE] [--self-test]\n");
+            std::printf("Usage: plate-guard-daemon [--stream ROLE] [--socket PATH] [--capture-dir DIR] [--preview-path FILE] [--models-dir DIR] [--self-test]\n");
             return 0;
         }
     }
 
+    const std::string resolvedModelsDir = resolveModelsDir(modelsDirArg, argv[0]);
+
     if (selfTest) {
         pg::RtpH264Depacketizer dep;
         pg::DiagCapture dc("/tmp/pg-selftest");
-        std::string err;
+        std::string err, alprErr;
         pg::MsdkDecoder dec;
         (void)dec.init(&err); // expected to fail off-MGU, must not crash
-        std::printf("plate-guard-daemon self-test OK (msdk=%s)\n", err.empty() ? "ready" : err.c_str());
+        pg::AlprEngine engine;
+        bool alprOk = engine.loadModels(resolvedModelsDir, &alprErr);
+        std::printf("plate-guard-daemon self-test OK (msdk=%s alpr=%s dir=%s)\n",
+                    err.empty() ? "ready" : err.c_str(),
+                    alprOk ? "ready" : alprErr.c_str(),
+                    resolvedModelsDir.c_str());
         return 0;
     }
 
@@ -315,6 +363,17 @@ int main(int argc, char **argv) {
         stats.lastError = decErr;
     }
 
+    pg::AlprEngine alpr;
+    pg::TemporalPlateFilter temporalFilter;
+    std::string alprErr;
+    stats.modelsDir = resolvedModelsDir;
+    stats.alprReady = alpr.loadModels(resolvedModelsDir, &alprErr);
+    std::fprintf(stderr, "[pg-daemon] ncnn alpr dir=%s ready=%d err=%s\n",
+                 resolvedModelsDir.c_str(), stats.alprReady ? 1 : 0, alprErr.c_str());
+    if (!stats.alprReady && stats.lastError.empty()) {
+        stats.lastError = alprErr;
+    }
+
     pg::RtpH264Depacketizer rtp;
     pg::DiagCapture diag(captureDir);
 
@@ -345,6 +404,7 @@ int main(int argc, char **argv) {
                 bool pend = extractJsonBool(cmd, "pending", false);
                 if (!cam.empty() && cam != stats.requestedCam) {
                     stats.requestedCam = cam;
+                    temporalFilter.reset();
                     switchSettleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(320);
                 } else if (pend && !stats.switchPending) {
                     switchSettleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
@@ -430,31 +490,56 @@ int main(int argc, char **argv) {
                                 stats.fps, stats.lastApp, stats.lastPersp, stats.lastSeiHex);
                         }
 
-                        // Offline EU/PL ALPR/OCR at speed-adaptive cadence (skipping brief switch settle window)
+                        // 2-stage NCNN ALPR/OCR (YOLOv9-t >= 0.70 -> CCT-XS ReLU >= 0.80/char -> 3x consecutive / 1.5s)
                         const uint32_t alprInterval = pg::alprIntervalMsForSpeed(stats.speedKmh);
                         auto alprElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(fNow - lastAlprRun).count();
                         bool settled = !stats.switchPending && fNow >= switchSettleUntil;
-                        if (settled && alprElapsedMs >= static_cast<long>(alprInterval)) {
+                        if (stats.alprReady && settled && alprElapsedMs >= static_cast<long>(alprInterval)) {
                             lastAlprRun = fNow;
                             stats.ocrRuns++;
-                            pg::PlateDetection det;
-                            if (pg::runAlprOnFrame(df.width, df.height, df.yPlane, df.yPitch, stats.cameraMode, &det)) {
-                                stats.ocrHits++;
-                                stats.lastOcrPlate = det.plate;
-                                stats.lastOcrCam = frameCam;
-                                stats.lastOcrConf = det.confidence;
+                            const int64_t fNowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                fNow.time_since_epoch()).count();
+                            pg::AlprFrameResult res = alpr.processFrame(
+                                df.width, df.height, df.yPlane, df.yPitch, df.uvPlane, df.uvPitch, frameCam);
+                            stats.detRejected += res.detRejected;
+                            stats.ocrRejected += res.ocrRejected;
+                            if (res.detPassed) {
+                                stats.detHits++;
                                 RuntimeStats::CamOcrState &camOcr =
                                     (frameCam == "rear") ? stats.rearOcr :
                                     (frameCam == "front" ? stats.frontOcr : stats.otherOcr);
-                                camOcr.plate = det.plate;
-                                camOcr.conf = det.confidence;
-                                camOcr.x = det.x;
-                                camOcr.y = det.y;
-                                camOcr.w = det.w;
-                                camOcr.h = det.h;
+                                camOcr.x = res.detection.x;
+                                camOcr.y = res.detection.y;
+                                camOcr.w = res.detection.w;
+                                camOcr.h = res.detection.h;
                                 camOcr.at = fNow;
-                                ipc.broadcast(buildOcrJson(det, frameCam, stats.speedKmh));
                             }
+                            bool confirmed3x = temporalFilter.observe(
+                                frameCam, fNowMs, res.ocrValid, res.detection.plate, nullptr);
+                            if (confirmed3x && res.ocrValid) {
+                                stats.ocrHits++;
+                                stats.lastOcrPlate = res.detection.plate;
+                                stats.lastOcrCam = frameCam;
+                                stats.lastOcrConf = res.detection.ocrMinCharConf;
+                                stats.lastConfirmedOcrAt = fNow;
+                                RuntimeStats::CamOcrState &camOcr =
+                                    (frameCam == "rear") ? stats.rearOcr :
+                                    (frameCam == "front" ? stats.frontOcr : stats.otherOcr);
+                                camOcr.plate = res.detection.plate;
+                                camOcr.conf = res.detection.ocrMinCharConf;
+                                camOcr.x = res.detection.x;
+                                camOcr.y = res.detection.y;
+                                camOcr.w = res.detection.w;
+                                camOcr.h = res.detection.h;
+                                camOcr.at = fNow;
+                                ipc.broadcast(buildOcrJson(res.detection, frameCam, stats.speedKmh));
+                            }
+                        }
+                        if (!stats.lastOcrPlate.empty() &&
+                            std::chrono::duration_cast<std::chrono::milliseconds>(fNow - stats.lastConfirmedOcrAt).count() >= 6000) {
+                            stats.lastOcrPlate.clear();
+                            stats.lastOcrCam.clear();
+                            stats.lastOcrConf = 0.0;
                         }
 
                         auto pMs = std::chrono::duration_cast<std::chrono::milliseconds>(fNow - lastPreviewExport).count();

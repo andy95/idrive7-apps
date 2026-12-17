@@ -1,0 +1,297 @@
+7767517
+295 326
+Input                    in0                      0 1 in0
+Convolution              convrelu_0               1 1 in0 4 0=32 1=3 11=3 12=1 13=1 14=0 2=1 3=1 4=0 5=1 6=864 9=1
+Padding                  pad_31                   1 1 4 5 0=0 1=1 2=0 3=1 4=0 5=-3.40282347e38 6=0
+Pooling                  maxpool2d_29             1 1 5 6 0=0 1=2 11=2 12=1 13=0 2=1 3=0 5=0
+ConvolutionDepthWise     padconvdw_0              1 1 6 7 0=32 1=3 11=3 12=1 13=2 14=0 15=1 16=1 2=1 3=2 4=0 5=0 6=288 7=32
+Convolution              convrelu_1               1 1 7 8 0=48 1=3 11=3 12=1 13=1 14=0 2=1 3=1 4=0 5=1 6=13824 9=1
+Convolution              convrelu_2               1 1 8 9 0=64 1=3 11=3 12=1 13=1 14=0 2=1 3=1 4=0 5=1 6=27648 9=1
+Padding                  pad_33                   1 1 9 10 0=0 1=1 2=0 3=1 4=0 5=-3.40282347e38 6=0
+Pooling                  maxpool2d_30             1 1 10 11 0=0 1=2 11=2 12=1 13=0 2=1 3=0 5=0
+ConvolutionDepthWise     convdw_151               1 1 11 12 0=64 1=3 11=3 12=1 13=2 14=1 2=1 3=2 4=1 5=0 6=576 7=64
+Convolution              convrelu_3               1 1 12 13 0=80 1=3 11=3 12=1 13=1 14=0 2=1 3=1 4=0 5=1 6=46080 9=1
+Convolution              convrelu_4               1 1 13 14 0=96 1=3 11=3 12=1 13=1 14=0 2=1 3=1 4=0 5=1 6=69120 9=1
+Convolution              conv_67                  1 1 14 15 0=384 1=2 11=2 12=1 13=2 14=0 2=1 3=2 4=0 5=0 6=147456
+Permute                  permute_69               1 1 15 16 0=3
+Reshape                  reshape_83               1 1 16 17 0=384 1=65
+Gemm                     gemm_0                   1 1 17 18 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=384
+Reshape                  reshape_84               1 1 18 19 0=64 1=65 2=1
+ReLU                     relu_39                  1 1 19 20
+MemoryData               CCT_OCR_1/pos_emb_1/BroadcastTo:0 0 1 21 0=64 1=65 2=1
+BinaryOp                 add_1                    2 1 20 21 22 0=0
+Split                    splitncnn_0              1 2 22 23 24
+BinaryOp                 mul_2                    1 1 23 25 0=2 1=1 2=0.195851818
+TanH                     tanh_54                  1 1 25 26
+MemoryData               CCT_OCR_1/transformer_block_1_1/dy_t_1/mul_1/ReadVariableOp:0 0 1 27 0=64
+MemoryData               CCT_OCR_1/transformer_block_1_1/dy_t_1/add/ReadVariableOp:0 0 1 28 0=64
+Reshape                  mul_3_ncnnreshape0       1 1 27 29 0=64 1=1 2=1
+BinaryOp                 mul_3                    2 1 26 29 30 0=2
+Reshape                  add_4_ncnnreshape0       1 1 28 31 0=64 1=1 2=1
+BinaryOp                 add_4                    2 1 30 31 32 0=0
+Split                    splitncnn_1              1 6 32 33 34 35 36 37 38
+Reshape                  F_linear_0_ncnnreshape0  1 1 35 39 6="0w,-1"
+Gemm                     gemm_1                   1 1 39 40 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_0_ncnnreshape1  2 1 40 36 41 6="0w,1h,1c"
+Reshape                  F_linear_1_ncnnreshape0  1 1 34 42 6="0w,-1"
+Gemm                     gemm_2                   1 1 42 43 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_1_ncnnreshape1  2 1 43 37 44 6="0w,1h,1c"
+Reshape                  F_linear_2_ncnnreshape0  1 1 33 45 6="0w,-1"
+Gemm                     gemm_3                   1 1 45 46 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_2_ncnnreshape1  2 1 46 38 47 6="0w,1h,1c"
+Reshape                  reshape_85               1 1 41 48 0=64 1=1 11=65 2=1
+Reshape                  reshape_86               1 1 44 49 0=64 1=1 11=65 2=1
+Reshape                  reshape_87               1 1 47 50 0=64 1=1 11=65 2=1
+MemoryData               CCT_OCR_1/transformer_block_1_1/multi_head_attention_1/value_1/Squeeze:0 0 1 51 0=64
+Reshape                  add_5_ncnnreshape0       1 1 51 52 0=64 1=1 11=1 2=1
+BinaryOp                 add_5                    2 1 48 52 53 0=0
+MemoryData               CCT_OCR_1/transformer_block_1_1/multi_head_attention_1/query_1/Squeeze:0 0 1 54 0=64
+MemoryData               CCT_OCR_1/transformer_block_1_1/multi_head_attention_1/key_1/Squeeze:0 0 1 55 0=64
+Reshape                  add_6_ncnnreshape0       1 1 55 56 0=64 1=1 11=1 2=1
+BinaryOp                 add_6                    2 1 50 56 57 0=0
+Reshape                  reshape_88               1 1 53 58 0=64 1=65 11=1 2=1
+Reshape                  add_7_ncnnreshape0       1 1 54 59 0=64 1=1 11=1 2=1
+BinaryOp                 add_7                    2 1 49 59 60 0=0
+BinaryOp                 mul_8                    1 1 60 61 0=2 1=1 2=0.125
+Reshape                  reshape_89               1 1 57 62 0=64 1=65 11=1 2=1
+Permute                  permute_70               1 1 61 63 0=3
+MatMul                   matmul_138               2 1 62 63 64
+Softmax                  softmax_48               1 1 64 65 0=2 1=1
+Permute                  permute_71               1 1 65 66 0=1
+MatMul                   matmul_139               2 1 66 58 67
+Reshape                  reshape_90               1 1 67 68 0=64 1=65
+Gemm                     gemm_4                   1 1 68 69 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_91               1 1 69 70 0=64 1=65 2=1
+BinaryOp                 add_9                    2 1 24 70 71 0=0
+Split                    splitncnn_2              1 2 71 72 73
+BinaryOp                 mul_10                   1 1 72 74 0=2 1=1 2=0.285055459
+TanH                     tanh_55                  1 1 74 75
+MemoryData               CCT_OCR_1/transformer_block_1_1/dy_t_1_2/mul_1/ReadVariableOp:0 0 1 76 0=64
+MemoryData               CCT_OCR_1/transformer_block_1_1/dy_t_1_2/add/ReadVariableOp:0 0 1 77 0=64
+Reshape                  mul_11_ncnnreshape0      1 1 76 78 0=64 1=1 2=1
+BinaryOp                 mul_11                   2 1 75 78 79 0=2
+Reshape                  add_12_ncnnreshape0      1 1 77 80 0=64 1=1 2=1
+BinaryOp                 add_12                   2 1 79 80 81 0=0
+Reshape                  reshape_92               1 1 81 82 0=64 1=65
+Gemm                     gemm_5                   1 1 82 83 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_93               1 1 83 84 0=64 1=65 2=1
+ReLU                     relu_40                  1 1 84 85
+Reshape                  reshape_94               1 1 85 86 0=64 1=65
+Gemm                     gemm_6                   1 1 86 87 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_95               1 1 87 88 0=64 1=65 2=1
+ReLU                     relu_41                  1 1 88 89
+BinaryOp                 add_13                   2 1 73 89 90 0=0
+Split                    splitncnn_3              1 2 90 91 92
+BinaryOp                 mul_14                   1 1 91 93 0=2 1=1 2=0.20600611
+TanH                     tanh_56                  1 1 93 94
+MemoryData               CCT_OCR_1/transformer_block_2_1/dy_t_2_1/mul_1/ReadVariableOp:0 0 1 95 0=64
+MemoryData               CCT_OCR_1/transformer_block_2_1/dy_t_2_1/add/ReadVariableOp:0 0 1 96 0=64
+Reshape                  mul_15_ncnnreshape0      1 1 95 97 0=64 1=1 2=1
+BinaryOp                 mul_15                   2 1 94 97 98 0=2
+Reshape                  add_16_ncnnreshape0      1 1 96 99 0=64 1=1 2=1
+BinaryOp                 add_16                   2 1 98 99 100 0=0
+Split                    splitncnn_4              1 6 100 101 102 103 104 105 106
+Reshape                  F_linear_3_ncnnreshape0  1 1 103 107 6="0w,-1"
+Gemm                     gemm_7                   1 1 107 108 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_3_ncnnreshape1  2 1 108 104 109 6="0w,1h,1c"
+Reshape                  F_linear_4_ncnnreshape0  1 1 102 110 6="0w,-1"
+Gemm                     gemm_8                   1 1 110 111 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_4_ncnnreshape1  2 1 111 105 112 6="0w,1h,1c"
+Reshape                  F_linear_5_ncnnreshape0  1 1 101 113 6="0w,-1"
+Gemm                     gemm_9                   1 1 113 114 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_5_ncnnreshape1  2 1 114 106 115 6="0w,1h,1c"
+Reshape                  reshape_96               1 1 109 116 0=64 1=1 11=65 2=1
+Reshape                  reshape_97               1 1 112 117 0=64 1=1 11=65 2=1
+Reshape                  reshape_98               1 1 115 118 0=64 1=1 11=65 2=1
+MemoryData               CCT_OCR_1/transformer_block_2_1/multi_head_attention_1_1/value_1/Squeeze:0 0 1 119 0=64
+Reshape                  add_17_ncnnreshape0      1 1 119 120 0=64 1=1 11=1 2=1
+BinaryOp                 add_17                   2 1 116 120 121 0=0
+MemoryData               CCT_OCR_1/transformer_block_2_1/multi_head_attention_1_1/query_1/Squeeze:0 0 1 122 0=64
+MemoryData               CCT_OCR_1/transformer_block_2_1/multi_head_attention_1_1/key_1/Squeeze:0 0 1 123 0=64
+Reshape                  add_18_ncnnreshape0      1 1 123 124 0=64 1=1 11=1 2=1
+BinaryOp                 add_18                   2 1 118 124 125 0=0
+Reshape                  reshape_99               1 1 121 126 0=64 1=65 11=1 2=1
+Reshape                  add_19_ncnnreshape0      1 1 122 127 0=64 1=1 11=1 2=1
+BinaryOp                 add_19                   2 1 117 127 128 0=0
+BinaryOp                 mul_20                   1 1 128 129 0=2 1=1 2=0.125
+Reshape                  reshape_100              1 1 125 130 0=64 1=65 11=1 2=1
+Permute                  permute_72               1 1 129 131 0=3
+MatMul                   matmul_140               2 1 130 131 132
+Softmax                  softmax_49               1 1 132 133 0=2 1=1
+Permute                  permute_73               1 1 133 134 0=1
+MatMul                   matmul_141               2 1 134 126 135
+Reshape                  reshape_101              1 1 135 136 0=64 1=65
+Gemm                     gemm_10                  1 1 136 137 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_102              1 1 137 138 0=64 1=65 2=1
+BinaryOp                 add_21                   2 1 92 138 139 0=0
+Split                    splitncnn_5              1 2 139 140 141
+BinaryOp                 mul_22                   1 1 140 142 0=2 1=1 2=0.194391623
+TanH                     tanh_57                  1 1 142 143
+MemoryData               CCT_OCR_1/transformer_block_2_1/dy_t_3_1/mul_1/ReadVariableOp:0 0 1 144 0=64
+MemoryData               CCT_OCR_1/transformer_block_2_1/dy_t_3_1/add/ReadVariableOp:0 0 1 145 0=64
+Reshape                  mul_23_ncnnreshape0      1 1 144 146 0=64 1=1 2=1
+BinaryOp                 mul_23                   2 1 143 146 147 0=2
+Reshape                  add_24_ncnnreshape0      1 1 145 148 0=64 1=1 2=1
+BinaryOp                 add_24                   2 1 147 148 149 0=0
+Reshape                  reshape_103              1 1 149 150 0=64 1=65
+Gemm                     gemm_11                  1 1 150 151 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_104              1 1 151 152 0=64 1=65 2=1
+ReLU                     relu_42                  1 1 152 153
+Reshape                  reshape_105              1 1 153 154 0=64 1=65
+Gemm                     gemm_12                  1 1 154 155 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_106              1 1 155 156 0=64 1=65 2=1
+ReLU                     relu_43                  1 1 156 157
+BinaryOp                 add_25                   2 1 141 157 158 0=0
+Split                    splitncnn_6              1 2 158 159 160
+BinaryOp                 mul_26                   1 1 159 161 0=2 1=1 2=0.244601339
+TanH                     tanh_58                  1 1 161 162
+MemoryData               CCT_OCR_1/transformer_block_3_1/dy_t_4_1/mul_1/ReadVariableOp:0 0 1 163 0=64
+MemoryData               CCT_OCR_1/transformer_block_3_1/dy_t_4_1/add/ReadVariableOp:0 0 1 164 0=64
+Reshape                  mul_27_ncnnreshape0      1 1 163 165 0=64 1=1 2=1
+BinaryOp                 mul_27                   2 1 162 165 166 0=2
+Reshape                  add_28_ncnnreshape0      1 1 164 167 0=64 1=1 2=1
+BinaryOp                 add_28                   2 1 166 167 168 0=0
+Split                    splitncnn_7              1 6 168 169 170 171 172 173 174
+Reshape                  F_linear_6_ncnnreshape0  1 1 171 175 6="0w,-1"
+Gemm                     gemm_13                  1 1 175 176 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_6_ncnnreshape1  2 1 176 172 177 6="0w,1h,1c"
+Reshape                  F_linear_7_ncnnreshape0  1 1 170 178 6="0w,-1"
+Gemm                     gemm_14                  1 1 178 179 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_7_ncnnreshape1  2 1 179 173 180 6="0w,1h,1c"
+Reshape                  F_linear_8_ncnnreshape0  1 1 169 181 6="0w,-1"
+Gemm                     gemm_15                  1 1 181 182 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_8_ncnnreshape1  2 1 182 174 183 6="0w,1h,1c"
+Reshape                  reshape_107              1 1 177 184 0=64 1=1 11=65 2=1
+Reshape                  reshape_108              1 1 180 185 0=64 1=1 11=65 2=1
+Reshape                  reshape_109              1 1 183 186 0=64 1=1 11=65 2=1
+MemoryData               CCT_OCR_1/transformer_block_3_1/multi_head_attention_2_1/value_1/Squeeze:0 0 1 187 0=64
+Reshape                  add_29_ncnnreshape0      1 1 187 188 0=64 1=1 11=1 2=1
+BinaryOp                 add_29                   2 1 184 188 189 0=0
+MemoryData               CCT_OCR_1/transformer_block_3_1/multi_head_attention_2_1/query_1/Squeeze:0 0 1 190 0=64
+MemoryData               CCT_OCR_1/transformer_block_3_1/multi_head_attention_2_1/key_1/Squeeze:0 0 1 191 0=64
+Reshape                  add_30_ncnnreshape0      1 1 191 192 0=64 1=1 11=1 2=1
+BinaryOp                 add_30                   2 1 186 192 193 0=0
+Reshape                  reshape_110              1 1 189 194 0=64 1=65 11=1 2=1
+Reshape                  add_31_ncnnreshape0      1 1 190 195 0=64 1=1 11=1 2=1
+BinaryOp                 add_31                   2 1 185 195 196 0=0
+BinaryOp                 mul_32                   1 1 196 197 0=2 1=1 2=0.125
+Reshape                  reshape_111              1 1 193 198 0=64 1=65 11=1 2=1
+Permute                  permute_74               1 1 197 199 0=3
+MatMul                   matmul_142               2 1 198 199 200
+Softmax                  softmax_50               1 1 200 201 0=2 1=1
+Permute                  permute_75               1 1 201 202 0=1
+MatMul                   matmul_143               2 1 202 194 203
+Reshape                  reshape_112              1 1 203 204 0=64 1=65
+Gemm                     gemm_16                  1 1 204 205 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_113              1 1 205 206 0=64 1=65 2=1
+BinaryOp                 add_33                   2 1 160 206 207 0=0
+Split                    splitncnn_8              1 2 207 208 209
+BinaryOp                 mul_34                   1 1 208 210 0=2 1=1 2=0.15149036
+TanH                     tanh_59                  1 1 210 211
+MemoryData               CCT_OCR_1/transformer_block_3_1/dy_t_5_1/mul_1/ReadVariableOp:0 0 1 212 0=64
+MemoryData               CCT_OCR_1/transformer_block_3_1/dy_t_5_1/add/ReadVariableOp:0 0 1 213 0=64
+Reshape                  mul_35_ncnnreshape0      1 1 212 214 0=64 1=1 2=1
+BinaryOp                 mul_35                   2 1 211 214 215 0=2
+Reshape                  add_36_ncnnreshape0      1 1 213 216 0=64 1=1 2=1
+BinaryOp                 add_36                   2 1 215 216 217 0=0
+Reshape                  reshape_114              1 1 217 218 0=64 1=65
+Gemm                     gemm_17                  1 1 218 219 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_115              1 1 219 220 0=64 1=65 2=1
+ReLU                     relu_44                  1 1 220 221
+Reshape                  reshape_116              1 1 221 222 0=64 1=65
+Gemm                     gemm_18                  1 1 222 223 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_117              1 1 223 224 0=64 1=65 2=1
+ReLU                     relu_45                  1 1 224 225
+BinaryOp                 add_37                   2 1 209 225 226 0=0
+Split                    splitncnn_9              1 2 226 227 228
+BinaryOp                 mul_38                   1 1 227 229 0=2 1=1 2=0.244215906
+TanH                     tanh_60                  1 1 229 230
+MemoryData               CCT_OCR_1/transformer_block_4_1/dy_t_6_1/mul_1/ReadVariableOp:0 0 1 231 0=64
+MemoryData               CCT_OCR_1/transformer_block_4_1/dy_t_6_1/add/ReadVariableOp:0 0 1 232 0=64
+Reshape                  mul_39_ncnnreshape0      1 1 231 233 0=64 1=1 2=1
+BinaryOp                 mul_39                   2 1 230 233 234 0=2
+Reshape                  add_40_ncnnreshape0      1 1 232 235 0=64 1=1 2=1
+BinaryOp                 add_40                   2 1 234 235 236 0=0
+Split                    splitncnn_10             1 6 236 237 238 239 240 241 242
+Reshape                  F_linear_9_ncnnreshape0  1 1 239 243 6="0w,-1"
+Gemm                     gemm_19                  1 1 243 244 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_9_ncnnreshape1  2 1 244 240 245 6="0w,1h,1c"
+Reshape                  F_linear_10_ncnnreshape0 1 1 238 246 6="0w,-1"
+Gemm                     gemm_20                  1 1 246 247 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_10_ncnnreshape1 2 1 247 241 248 6="0w,1h,1c"
+Reshape                  F_linear_11_ncnnreshape0 1 1 237 249 6="0w,-1"
+Gemm                     gemm_21                  1 1 249 250 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  F_linear_11_ncnnreshape1 2 1 250 242 251 6="0w,1h,1c"
+Reshape                  reshape_118              1 1 245 252 0=64 1=1 11=65 2=1
+Reshape                  reshape_119              1 1 248 253 0=64 1=1 11=65 2=1
+Reshape                  reshape_120              1 1 251 254 0=64 1=1 11=65 2=1
+MemoryData               CCT_OCR_1/transformer_block_4_1/multi_head_attention_3_1/value_1/Squeeze:0 0 1 255 0=64
+Reshape                  add_41_ncnnreshape0      1 1 255 256 0=64 1=1 11=1 2=1
+BinaryOp                 add_41                   2 1 252 256 257 0=0
+MemoryData               CCT_OCR_1/transformer_block_4_1/multi_head_attention_3_1/query_1/Squeeze:0 0 1 258 0=64
+MemoryData               CCT_OCR_1/transformer_block_4_1/multi_head_attention_3_1/key_1/Squeeze:0 0 1 259 0=64
+Reshape                  add_42_ncnnreshape0      1 1 259 260 0=64 1=1 11=1 2=1
+BinaryOp                 add_42                   2 1 254 260 261 0=0
+Reshape                  reshape_121              1 1 257 262 0=64 1=65 11=1 2=1
+Reshape                  add_43_ncnnreshape0      1 1 258 263 0=64 1=1 11=1 2=1
+BinaryOp                 add_43                   2 1 253 263 264 0=0
+BinaryOp                 mul_44                   1 1 264 265 0=2 1=1 2=0.125
+Reshape                  reshape_122              1 1 261 266 0=64 1=65 11=1 2=1
+Permute                  permute_76               1 1 265 267 0=3
+MatMul                   matmul_144               2 1 266 267 268
+Softmax                  softmax_51               1 1 268 269 0=2 1=1
+Permute                  permute_77               1 1 269 270 0=1
+MatMul                   matmul_145               2 1 270 262 271
+Reshape                  reshape_123              1 1 271 272 0=64 1=65
+Gemm                     gemm_22                  1 1 272 273 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_124              1 1 273 274 0=64 1=65 2=1
+BinaryOp                 add_45                   2 1 228 274 275 0=0
+Split                    splitncnn_11             1 2 275 276 277
+BinaryOp                 mul_46                   1 1 276 278 0=2 1=1 2=0.110726871
+TanH                     tanh_61                  1 1 278 279
+MemoryData               CCT_OCR_1/transformer_block_4_1/dy_t_7_1/mul_1/ReadVariableOp:0 0 1 280 0=64
+MemoryData               CCT_OCR_1/transformer_block_4_1/dy_t_7_1/add/ReadVariableOp:0 0 1 281 0=64
+Reshape                  mul_47_ncnnreshape0      1 1 280 282 0=64 1=1 2=1
+BinaryOp                 mul_47                   2 1 279 282 283 0=2
+Reshape                  add_48_ncnnreshape0      1 1 281 284 0=64 1=1 2=1
+BinaryOp                 add_48                   2 1 283 284 285 0=0
+Reshape                  reshape_125              1 1 285 286 0=64 1=65
+Gemm                     gemm_23                  1 1 286 287 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_126              1 1 287 288 0=64 1=65 2=1
+ReLU                     relu_46                  1 1 288 289
+Reshape                  reshape_127              1 1 289 290 0=64 1=65
+Gemm                     gemm_24                  1 1 290 291 10=4 2=0 3=1 4=0 5=1 6=1 7=65 8=64 9=64
+Reshape                  reshape_128              1 1 291 292 0=64 1=65 2=1
+ReLU                     relu_47                  1 1 292 293
+BinaryOp                 add_49                   2 1 277 293 294 0=0
+Split                    splitncnn_12             1 4 294 295 296 297 298
+Reshape                  F_linear_12_ncnnreshape0 1 1 296 299 6="0w,-1"
+Gemm                     gemm_25                  1 1 299 300 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=256 9=64
+Reshape                  F_linear_12_ncnnreshape1 2 1 300 297 301 6="0w,1h,1c"
+Reshape                  F_linear_13_ncnnreshape0 1 1 295 302 6="0w,-1"
+Gemm                     gemm_26                  1 1 302 303 10=-1 2=0 3=1 4=0 5=1 6=1 7=65 8=256 9=64
+Reshape                  F_linear_13_ncnnreshape1 2 1 303 298 304 6="0w,1h,1c"
+Reshape                  reshape_129              1 1 301 305 0=64 1=4 2=65
+Reshape                  reshape_130              1 1 304 306 0=64 1=4 2=65
+MemoryData               CCT_OCR_1/token_reducer_1/multi_head_attention_4_1/value_1/Add/ReadVariableOp:0 0 1 307 0=64 1=4
+Reshape                  add_50_ncnnreshape0      1 1 307 308 0=64 1=4 2=1
+BinaryOp                 add_50                   2 1 305 308 309 0=0
+MemoryData               CCT_OCR_1/token_reducer_1/multi_head_attention_4_1/key_1/Add/ReadVariableOp:0 0 1 310 0=64 1=4
+Reshape                  add_51_ncnnreshape0      1 1 310 311 0=64 1=4 2=1
+BinaryOp                 add_51                   2 1 306 311 312 0=0
+Permute                  permute_v_fix            1 1 309 317 0=3
+Permute                  permute_k_fix            1 1 312 318 0=2
+MemoryData               Reshape__112:0           0 1 319 0=64 1=9 2=4
+MatMul                   matmultransb_0           2 1 319 318 320 0=1
+Reshape                  reshape_133              1 1 320 321 0=65 1=9 11=4 2=1
+BinaryOp                 mul_52                   1 1 321 322 0=2 1=1 2=0.125
+Softmax                  softmax_52               1 1 322 323 0=3 1=1
+Reshape                  reshape_134              1 1 323 324 0=65 1=9 2=4
+MatMul                   matmultransb_1           2 1 324 317 325 0=1
+Reshape                  reshape_135              1 1 325 326 0=64 1=9 11=4 2=1
+Permute                  permute_82               1 1 326 327 0=2
+Reshape                  reshape_136              1 1 327 328 0=256 1=9
+Gemm                     gemm_27                  1 1 328 329 10=4 2=0 3=1 4=0 5=1 6=1 7=9 8=64 9=256
+Gemm                     gemm_28                  1 1 329 330 10=4 2=0 3=1 4=0 5=1 6=1 7=9 8=37 9=64
+Reshape                  reshape_137              1 1 330 331 0=37 1=9 2=1
+Softmax                  softmax_53               1 1 331 out0 0=2 1=1

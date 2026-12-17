@@ -1,48 +1,33 @@
 #pragma once
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace pg {
 
-struct RoiFrame {
-    uint32_t origX = 0;
-    uint32_t origY = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    std::vector<uint8_t> gray; // tightly packed width * height
-};
-
 // Dynamic ALPR frame interval (ms) based on vehicle speed (km/h):
-//   <= 15 km/h -> 330 ms (~3.0 fps)
-//   16..60 km/h -> 250 ms (~4.0 fps)
-//   > 60 km/h -> 200 ms (~5.0 fps)
+//   <= 15 km/h -> 350 ms (~2.8 fps)
+//   16..60 km/h -> 300 ms (~3.3 fps)
+//   > 60 km/h -> 250 ms (~4.0 fps)
 uint32_t alprIntervalMsForSpeed(double speedKmh);
 
-// Crops center road band from Y plane (skips top sky and bottom hood/bumper).
-// Works cleanly on 1280x480, 640x480, or smaller frames.
-RoiFrame extractRoadRoi(uint32_t srcW,
-                        uint32_t srcH,
-                        const uint8_t *yPlane,
-                        uint32_t yPitch,
-                        const std::string &cameraMode = "front_rear");
+// Extracts an RGB region of interest [x0..x0+roiW, y0..y0+roiH] from NV12 (yPlane + uvPlane)
+// or grayscale-only (uvPlane == nullptr -> replicated RGB).
+void extractNv12RoiRgb(uint32_t srcW,
+                       uint32_t srcH,
+                       const uint8_t *yPlane,
+                       uint32_t yPitch,
+                       const uint8_t *uvPlane,
+                       uint32_t uvPitch,
+                       uint32_t x0,
+                       uint32_t y0,
+                       uint32_t roiW,
+                       uint32_t roiH,
+                       std::vector<uint8_t> &outRgb);
 
-// Fast tile-based Contrast Limited Adaptive Histogram Equalization (CLAHE) in-place.
-// Essential for dark garages and retroreflective plates hit by headlights at night.
-void applyClaheInPlace(uint8_t *gray,
-                       uint32_t width,
-                       uint32_t height,
-                       uint32_t tilesX = 8,
-                       uint32_t tilesY = 4,
-                       float clipLimit = 3.0f);
-
-// Fast Bradley integral-image adaptive threshold for a cropped plate patch.
-// Produces binary mask where 1 = dark character ink, 0 = bright plate background.
-void adaptiveThresholdDarkInk(const uint8_t *patch,
+// Applies gentle [p3..p97] contrast normalization to a tight RGB plate crop when raw pass fails glare/night.
+void stretchPlateCropContrast(const uint8_t *srcRgb,
                               uint32_t w,
                               uint32_t h,
-                              std::vector<uint8_t> &outInkMask,
-                              int windowRadius = -1,
-                              int contrastPct = 13);
+                              std::vector<uint8_t> &outRgb);
 
 } // namespace pg

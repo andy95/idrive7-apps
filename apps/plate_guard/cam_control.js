@@ -118,7 +118,7 @@ function CameraController(opts) {
     this.connecting = false;
     this.lastConnectAt = 0;
     this.useWireNumbers = false;
-    this.cycleIntervalMs = Number(opts.cycleIntervalMs) || 1800;
+    this.cycleIntervalMs = Number(opts.cycleIntervalMs) || 2100;
     this.settleMs = Number(opts.settleMs) || 350;
     this.cycleCam = this.mode === 'rear_only' ? 'rear' : 'front';
     this.activeCam = this.mode === 'rear_only' ? 'rear' : (this.mode === 'all_cams' ? 'all' : 'front');

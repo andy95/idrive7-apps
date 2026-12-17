@@ -2,11 +2,9 @@
 #include "../src/alpr_preproc.hpp"
 #include "../src/diag_capture.hpp"
 #include "../src/h264_meta.hpp"
-#include "../src/pl_ocr_model.hpp"
 #include "../src/png_writer.hpp"
 #include "../src/preview_writer.hpp"
 #include "../src/rtp_h264.hpp"
-#include "eu_plate_glyphs.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -176,58 +174,143 @@ void testPreviewPgm() {
     std::printf("  testPreviewPgm: OK (%ux%u split=%.2f + zoom=1)\n", pw, ph, splitRatio);
 }
 
-void testAlprEndToEndPolishPlates() {
-    assert(pg::alprIntervalMsForSpeed(5.0) == 330);
-    assert(pg::alprIntervalMsForSpeed(45.0) == 250);
-    assert(pg::alprIntervalMsForSpeed(95.0) == 200);
+bool loadPpmFile(const char *path, uint32_t &w, uint32_t &h, std::vector<uint8_t> &rgb) {
+    FILE *f = std::fopen(path, "rb");
+    if (!f) return false;
+    char magic[8] = {};
+    int iw = 0, ih = 0, maxv = 0;
+    if (std::fscanf(f, "%7s %d %d %d", magic, &iw, &ih, &maxv) != 4 || std::string(magic) != "P6") {
+        std::fclose(f);
+        return false;
+    }
+    std::fgetc(f);
+    w = static_cast<uint32_t>(iw);
+    h = static_cast<uint32_t>(ih);
+    rgb.resize(static_cast<size_t>(w) * h * 3);
+    size_t n = std::fread(rgb.data(), 1, rgb.size(), f);
+    std::fclose(f);
+    return n == rgb.size();
+}
 
-    // Scenario A: Daytime 1280x480 scene with real EU/PL plates on car bumper
-    struct Case { const char *plate; int px; int py; int pw; int ph; uint8_t bg; uint8_t ink; float glare; };
-    const Case cases[] = {
-        { "WA3911L", 540, 250, 196, 44, 236, 22, 0.0f },
-        { "BI1888E", 520, 265, 176, 40, 225, 25, 15.0f },
-        { "PO8042X", 480, 235, 168, 38, 175, 32, 42.0f }, // garage low light + headlight glare ramp
-        { "WX1001T", 610, 278, 154, 35, 245, 58, -35.0f } // bright overexposed plate with slight contrast drop
-    };
-
-    const uint32_t W = 1280, H = 480;
-    for (const auto &tc : cases) {
-        std::vector<uint8_t> frame(static_cast<size_t>(W) * H, 48);
-        // Add road sky & car silhouette background clutter (must not confuse detector)
-        for (uint32_t y = 0; y < H; y++) {
-            uint8_t base = (y < 75) ? 165 : (y < 140 ? 78 : static_cast<uint8_t>(42 + (y - 140) / 8));
-            std::fill(frame.begin() + y * W, frame.begin() + (y + 1) * W, base);
-        }
-        // Car bumper dark block behind plate
-        for (int y = tc.py - 28; y < tc.py + tc.ph + 24; y++) {
-            for (int x = tc.px - 60; x < tc.px + tc.pw + 60; x++) {
-                if (x >= 0 && x < static_cast<int>(W) && y >= 0 && y < static_cast<int>(H)) {
-                    frame[static_cast<size_t>(y) * W + x] = 36;
-                }
+void rgbToYuv420pNv12(const uint8_t *rgb, uint32_t w, uint32_t h,
+                       std::vector<uint8_t> &yPlane, std::vector<uint8_t> &uvPlane) {
+    yPlane.resize(static_cast<size_t>(w) * h);
+    uvPlane.resize(static_cast<size_t>(w) * (h / 2));
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            const uint8_t *p = rgb + (static_cast<size_t>(y) * w + x) * 3;
+            int r = p[0], g = p[1], b = p[2];
+            int yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            yPlane[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(std::max(0, std::min(255, yv)));
+            if ((y & 1u) == 0 && (x & 1u) == 0) {
+                int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                size_t uvIdx = static_cast<size_t>(y >> 1) * w + x;
+                uvPlane[uvIdx + 0] = static_cast<uint8_t>(std::max(0, std::min(255, u)));
+                uvPlane[uvIdx + 1] = static_cast<uint8_t>(std::max(0, std::min(255, v)));
             }
         }
-        pgtest::stampPlateIntoFrame(frame, W, H, tc.px, tc.py, tc.pw, tc.ph,
-                                    tc.plate, tc.bg, tc.ink, tc.glare);
-
-        pg::PlateDetection det;
-        bool ok = pg::runAlprOnFrame(W, H, frame.data(), W, "front_rear", &det);
-        assert(ok);
-        std::printf("  testAlpr[%s] -> read=%s conf=%.2f box=(%u,%u %ux%u)\n",
-                    tc.plate, det.plate.c_str(), det.confidence, det.x, det.y, det.w, det.h);
-        assert(det.plate == tc.plate);
-        assert(det.w >= 40 && det.h >= 12);
     }
+}
 
-    // Scenario B: Repeating fence pickets background must NOT emit a fake plate
-    std::vector<uint8_t> noiseFrame(static_cast<size_t>(W) * H, 180);
-    for (uint32_t y = 120; y < 320; y++) {
-        for (uint32_t x = 200; x < 900; x++) {
-            noiseFrame[static_cast<size_t>(y) * W + x] = ((x / 10) % 2 == 0) ? 40 : 215;
+void testTemporalFilter() {
+    pg::TemporalPlateFilter f;
+    int streak = 0;
+    assert(!f.observe("front", 1000, true, "WA3911L", &streak) && streak == 1);
+    assert(!f.observe("front", 1300, true, "WA3911L", &streak) && streak == 2);
+    assert(f.observe("front", 1600, true, "WA3911L", &streak) && streak == 3);
+
+    // Mismatch or empty frame resets streak
+    assert(!f.observe("front", 1800, false, "", &streak) && streak == 0);
+    assert(!f.observe("front", 2000, true, "BI1888E", &streak) && streak == 1);
+    assert(!f.observe("front", 2300, true, "BI1888E", &streak) && streak == 2);
+    // Window > 1500 ms resets streak to 1
+    assert(!f.observe("front", 3600, true, "BI1888E", &streak) && streak == 1);
+    assert(!f.observe("front", 3900, true, "BI1888E", &streak) && streak == 2);
+    assert(f.observe("front", 4200, true, "BI1888E", &streak) && streak == 3);
+    std::printf("  testTemporalFilter: OK (3-frame 1.5s consensus enforced)\n");
+}
+
+void testNcnnAlprEndToEnd() {
+    assert(pg::alprIntervalMsForSpeed(5.0) == 350);
+    assert(pg::alprIntervalMsForSpeed(45.0) == 300);
+    assert(pg::alprIntervalMsForSpeed(95.0) == 250);
+
+    pg::AlprEngine engine;
+    std::string err;
+    assert(engine.loadModels("prebuilt/models", &err));
+    assert(engine.ready());
+
+    // 1. Direct Stage B OCR on real cropped plate fixtures
+    uint32_t pw1 = 0, ph1 = 0, pw2 = 0, ph2 = 0;
+    std::vector<uint8_t> prgb1, prgb2;
+    assert(loadPpmFile("test/test_plate_1.ppm", pw1, ph1, prgb1));
+    assert(loadPpmFile("test/test_plate_2.ppm", pw2, ph2, prgb2));
+
+    std::string r1, r2;
+    float minC1 = 0, avgC1 = 0, minC2 = 0, avgC2 = 0;
+    assert(engine.recognizePlateCropRgb(prgb1.data(), pw1, ph1, &r1, &minC1, &avgC1));
+    assert(r1 == "AD799KB" && minC1 >= 0.80f);
+    std::printf("  testNcnnOcr[test_plate_1]: read=%s minChar=%.2f avg=%.2f\n", r1.c_str(), minC1, avgC1);
+
+    assert(engine.recognizePlateCropRgb(prgb2.data(), pw2, ph2, &r2, &minC2, &avgC2));
+    assert(r2 == "KRW301" && minC2 >= 0.80f);
+    std::printf("  testNcnnOcr[test_plate_2]: read=%s minChar=%.2f avg=%.2f\n", r2.c_str(), minC2, avgC2);
+
+    // 2. Empty night + rain glare / bright headlights / striped road lines (1280x480) -> ZERO detections & ZERO OCR hallucinations!
+    const uint32_t W = 1280, H = 480;
+    std::vector<uint8_t> nightY(static_cast<size_t>(W) * H, 22);
+    for (uint32_t y = 140; y < 280; y++) {
+        for (uint32_t x = 350; x < 410; x++) nightY[y * W + x] = 245; // bright headlight flare
+        for (uint32_t x = 860; x < 920; x++) nightY[y * W + x] = 245;
+    }
+    for (uint32_t y = 300; y < 420; y++) {
+        for (uint32_t x = 440; x < 840; x++) {
+            nightY[y * W + x] = ((x / 8) % 2 == 0) ? 180 : 30; // wet road reflection bars
         }
     }
-    pg::PlateDetection falseDet;
-    assert(!pg::runAlprOnFrame(W, H, noiseFrame.data(), W, "front_only", &falseDet));
-    std::printf("  testAlprFalsePositiveRejection: OK\n");
+    pg::AlprFrameResult emptyRes = engine.processFrame(W, H, nightY.data(), W, nullptr, 0, "front");
+    assert(!emptyRes.detPassed);
+    assert(!emptyRes.ocrValid);
+    assert(emptyRes.ocrRejected == 0); // Stage B must NOT run when detector finds no plate!
+    std::printf("  testNcnnNightGlareRejection: OK (detPassed=0 ocrRejected=0)\n");
+
+    // 3. Full 2-stage detection + OCR on 1280x480 NV12 scene (210x48 plate = 4.38:1 aspect)
+    std::vector<uint8_t> sceneRgb(static_cast<size_t>(W) * H * 3, 62);
+    int tx = 440, ty = 225, tw = 210, th = 48;
+    for (int y = ty - 34; y < ty + th + 28; y++) {
+        for (int x = tx - 85; x < tx + tw + 85; x++) {
+            size_t i = (static_cast<size_t>(y) * W + x) * 3;
+            sceneRgb[i + 0] = 34; sceneRgb[i + 1] = 36; sceneRgb[i + 2] = 40;
+        }
+    }
+    for (int y = 0; y < th; y++) {
+        uint32_t sy = (static_cast<uint32_t>(y) * ph1) / static_cast<uint32_t>(th);
+        for (int x = 0; x < tw; x++) {
+            uint32_t sx = (static_cast<uint32_t>(x) * pw1) / static_cast<uint32_t>(tw);
+            for (int c = 0; c < 3; c++) {
+                sceneRgb[(static_cast<size_t>(ty + y) * W + (tx + x)) * 3 + c] =
+                    prgb1[(static_cast<size_t>(sy) * pw1 + sx) * 3 + c];
+            }
+        }
+    }
+    std::vector<uint8_t> yPl, uvPl;
+    rgbToYuv420pNv12(sceneRgb.data(), W, H, yPl, uvPl);
+
+    // Trigger 3 consecutive center scans via TemporalPlateFilter
+    pg::TemporalPlateFilter tFilter;
+    bool confirmed = false;
+    for (int step = 0; step < 3; step++) {
+        pg::AlprFrameResult fr = engine.processFrame(W, H, yPl.data(), W, uvPl.data(), W, "front");
+        assert(fr.detPassed && fr.detection.detScore >= 0.70f);
+        assert(fr.detection.w >= 75);
+        assert(fr.ocrValid && fr.detection.plate == "AD799KB");
+        assert(fr.detection.ocrMinCharConf >= 0.80f);
+        confirmed = tFilter.observe("front", 1000 + step * 350, fr.ocrValid, fr.detection.plate);
+        if (step < 2) assert(!confirmed);
+    }
+    assert(confirmed);
+    std::printf("  testNcnnEndToEnd1280x480: OK (3x confirmed AD799KB)\n");
 }
 
 } // namespace
@@ -238,7 +321,8 @@ int main() {
     testG30IcamSei();
     testDiagCaptureAndPng();
     testPreviewPgm();
-    testAlprEndToEndPolishPlates();
+    testTemporalFilter();
+    testNcnnAlprEndToEnd();
     std::printf("All plate-guard-daemon C++ unit tests passed.\n");
     return 0;
 }

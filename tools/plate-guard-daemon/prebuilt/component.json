@@ -1,9 +1,9 @@
 {
   "id": "plate-guard-daemon",
   "kind": "tool",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "title": "Plate Guard AVB/OCR Daemon",
-  "description": "Natywny daemon AVB + Intel MSDK + offline ALPR/OCR (CLAHE + Neural EU/PL) dla Plate Guard.",
+  "description": "Natywny daemon AVB + Intel MSDK + dwuetapowy NCNN ALPR/OCR (YOLOv9-t + CCT-XS ReLU) dla Plate Guard.",
   "optional": true,
   "uninstallable": true,
   "mguHmi": ["ID7"],
@@ -12,6 +12,10 @@
   },
   "files": [
     { "path": "plate-guard-daemon", "from": "plate-guard-daemon", "mode": "0755" },
+    { "path": "models/yolo_v9_t_384.ncnn.param", "from": "models/yolo_v9_t_384.ncnn.param", "mode": "0644" },
+    { "path": "models/yolo_v9_t_384.ncnn.bin", "from": "models/yolo_v9_t_384.ncnn.bin", "mode": "0644" },
+    { "path": "models/cct_xs_relu_v1.ncnn.param", "from": "models/cct_xs_relu_v1.ncnn.param", "mode": "0644" },
+    { "path": "models/cct_xs_relu_v1.ncnn.bin", "from": "models/cct_xs_relu_v1.ncnn.bin", "mode": "0644" },
     { "path": "LICENSE", "from": "LICENSE", "mode": "0644" }
   ],
   "units": [

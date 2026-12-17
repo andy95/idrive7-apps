@@ -92,7 +92,7 @@ function createService(bg) {
     const { log, settings, dataDir } = bg;
     const db = new PlateDatabase();
     const tracker = new ConfirmationTracker({
-        confirmFrames: settings.get('confirmFrames') || 2,
+        confirmFrames: settings.get('confirmFrames') || 1,
         cooldownMs: (settings.get('cooldownSec') || 90) * 1000
     });
 
@@ -138,8 +138,12 @@ function createService(bg) {
         previewReadErr: '',
         frontPreviewErr: '',
         rearPreviewErr: '',
+        alprReady: false,
         ocrRuns: 0,
+        detHits: 0,
         ocrHits: 0,
+        detRejected: 0,
+        ocrRejected: 0,
         lastOcrConf: 0,
         lastOcrBox: null,
         frontOcr: null,
@@ -226,7 +230,7 @@ function createService(bg) {
 
     function syncTrackerSettings() {
         tracker.configure({
-            confirmFrames: settings.get('confirmFrames') || 2,
+            confirmFrames: settings.get('confirmFrames') || 1,
             cooldownMs: (settings.get('cooldownSec') || 90) * 1000
         });
     }
@@ -397,10 +401,14 @@ function createService(bg) {
                             if (msg.previewW != null) state.previewW = Number(msg.previewW) || 0;
                             if (msg.previewH != null) state.previewH = Number(msg.previewH) || 0;
                             if (msg.previewSplitRatio != null) state.previewSplitRatio = Number(msg.previewSplitRatio) || 1.0;
+                            if (msg.alprReady != null) state.alprReady = !!msg.alprReady;
                             if (msg.ocrRuns != null) state.ocrRuns = Number(msg.ocrRuns) || 0;
+                            if (msg.detHits != null) state.detHits = Number(msg.detHits) || 0;
                             if (msg.ocrHits != null) state.ocrHits = Number(msg.ocrHits) || 0;
-                            if (msg.lastOcrPlate) state.lastScannedPlate = msg.lastOcrPlate;
-                            if (msg.lastOcrCam) state.lastScannedCam = msg.lastOcrCam;
+                            if (msg.detRejected != null) state.detRejected = Number(msg.detRejected) || 0;
+                            if (msg.ocrRejected != null) state.ocrRejected = Number(msg.ocrRejected) || 0;
+                            if (msg.lastOcrPlate != null) state.lastScannedPlate = msg.lastOcrPlate || '--';
+                            if (msg.lastOcrCam != null) state.lastScannedCam = msg.lastOcrCam || '-';
                             if (msg.lastOcrConf != null) state.lastOcrConf = Number(msg.lastOcrConf) || 0;
                             state.lastError = msg.lastError || '';
                         } else if (msg.type === 'ocr' && msg.plate) {
@@ -894,11 +902,16 @@ mgu.run({
                     });
                 } else {
                     const confPct = st.lastOcrConf > 0 ? (' (' + Math.round(st.lastOcrConf * 100) + '%)') : '';
-                    cv.text('SILNIK ALPR/OCR (C++ CLAHE + NEURAL EU/PL)', 54, scanY + 30, 17, t.dim, { font: 'bold' });
-                    cv.text('Ostatni OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']' + confPct,
-                        54, scanY + 66, 25, st.lastScannedPlate && st.lastScannedPlate !== '--' ? GO : M_CYAN, { font: 'bold' });
-                    cv.text('Przebiegi ALPR: ' + st.ocrRuns + '  |  Odczyty tablic: ' + st.ocrHits + '  |  Audio: ' + (st.lastAudioStatus || 'gotowy'),
-                        54, scanY + 98, 16, t.text);
+                    const hasPlate = !!(st.lastScannedPlate && st.lastScannedPlate !== '--');
+                    const rejTotal = (st.detRejected || 0) + (st.ocrRejected || 0);
+                    const plateDisplay = hasPlate
+                        ? (st.lastScannedPlate + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']' + confPct)
+                        : ('-- (odrzucono: ' + rejTotal + ')');
+                    cv.text('SILNIK ALPR/OCR (NCNN YOLOv9-t >=0.70 + CCT-XS >=0.80, 3x/1.5s)', 54, scanY + 30, 15, t.dim, { font: 'bold' });
+                    cv.text('Ostatni OCR: ' + plateDisplay,
+                        54, scanY + 66, 23, hasPlate ? GO : M_CYAN, { font: 'bold' });
+                    cv.text('NCNN: ' + (st.alprReady ? 'OK' : 'BRAK') + ' | Det: ' + st.detHits + ' (odrz ' + st.detRejected + ') | OCR: ' + st.ocrHits + ' (odrz ' + st.ocrRejected + ') | Audio: ' + (st.lastAudioStatus || 'ok'),
+                        54, scanY + 98, 15, st.alprReady ? t.text : WARN);
                     cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zrzuty PNG: ' + st.capturedCount + ' w ' + st.captureDir),
                         54, scanY + 126, 15, st.capturing ? CRIT : t.dim);
                     cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 153, 15, st.lastError ? WARN : t.dim);
@@ -931,7 +944,7 @@ mgu.run({
 
                 cv.text('BEZPIECZENSTWO I REGULY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
                 cv.text('- Ustepowanie PDC/360: AKTYWNE | Limit CPU daemona: 35%', rx + 24, topY + 370, 19, t.text);
-                cv.text('- Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Potw: ' + (settings.get('confirmFrames') || 2) + ' kl.', rx + 24, topY + 402, 19, t.text);
+                cv.text('- Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Potw NCNN: 3kl + UI:' + (settings.get('confirmFrames') || 1), rx + 24, topY + 402, 18, t.text);
                 cv.text('- Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
 
@@ -1179,8 +1192,12 @@ mgu.run({
                 }
                 cv.roundRect(rx + 20, topY + 360, rw - 40, 84, 8, withAlpha(verdictCol, 0.14));
                 cv.strokeRoundRect(rx + 20, topY + 360, rw - 40, 84, 8, 1.5, verdictCol);
-                cv.text('OCR: ' + (st.lastScannedPlate || '--') + ' [' + String(st.lastScannedCam || '-').toUpperCase() + '] (' + st.ocrHits + '/' + st.ocrRuns + ')',
-                    rx + 36, topY + 385, 14, M_CYAN, { font: 'bold' });
+                const hasPrevPlate = !!(st.lastScannedPlate && st.lastScannedPlate !== '--');
+                const prevOcrLine = hasPrevPlate
+                    ? (st.lastScannedPlate + ' [' + String(st.lastScannedCam || '-').toUpperCase() + '] (' + st.ocrHits + '/' + st.detHits + ')')
+                    : ('-- | odrz det:' + (st.detRejected || 0) + ' ocr:' + (st.ocrRejected || 0));
+                cv.text('OCR NCNN: ' + prevOcrLine,
+                    rx + 36, topY + 385, 14, hasPrevPlate ? GO : M_CYAN, { font: 'bold' });
                 cv.text(verdict, rx + 36, topY + 412, 18, verdictCol, { font: 'bold' });
                 cv.text(verdictSub.slice(0, 56), rx + 36, topY + 436, 14, t.text);
             }
@@ -1237,7 +1254,7 @@ mgu.run({
                 const items = [
                     ['Tryb kamer', camTxt],
                     ['Dopasowanie OCR', (settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B)' : 'Tylko dokladne'],
-                    ['Potwierdzenie', (settings.get('confirmFrames') || 2) + ' klatki'],
+                    ['Potwierdzenie', '3x NCNN + ' + (settings.get('confirmFrames') || 1) + 'x UI'],
                     ['Cooldown alertu', (settings.get('cooldownSec') || 90) + ' s'],
                     ['Alert dzwiekowy', settings.get('soundAlert') !== false ? 'WLACZONY' : 'WYLACZONY'],
                     ['Nakladka overlay', settings.get('overlayAlert') !== false ? 'WLACZONA' : 'WYLACZONA']

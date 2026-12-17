@@ -6,6 +6,8 @@ on:
     paths:
       - 'tools/plate-guard-daemon/src/**'
       - 'tools/plate-guard-daemon/test/**'
+      - 'tools/plate-guard-daemon/prebuilt/models/**'
+      - 'tools/plate-guard-daemon/prebuilt/component.json'
       - 'tools/plate-guard-daemon/Makefile'
       - 'apps/plate_guard/**'
       - 'kit/tools/test_plate_guard.js'
@@ -27,15 +29,54 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Cache static NCNN 20261020 (ubuntu:18.04 GCC 7.5)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ncnn-install
+          key: ubuntu1804-ncnn-20261020-sse-noomp-v1
+
       - name: Build & test plate-guard-daemon in ubuntu:18.04 (glibc 2.27)
         run: |
+          mkdir -p /tmp/ncnn-install
           set +e
-          docker run --rm -v "$PWD:/src" -w /src/tools/plate-guard-daemon ubuntu:18.04 bash -lc '
+          docker run --rm -v "$PWD:/src" -v "/tmp/ncnn-install:/opt/ncnn" -w /src/tools/plate-guard-daemon ubuntu:18.04 bash -lc '
             set -e
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make file binutils
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              g++ make file binutils cmake curl unzip ca-certificates
+
+            if [ ! -f /opt/ncnn/lib/libncnn.a ]; then
+              echo "=== Building static NCNN 20261020 (no OpenMP, SSE2/4.2 Atom-safe) ==="
+              curl -sSL -o /tmp/ncnn.tar.gz https://github.com/Tencent/ncnn/archive/refs/tags/20261020.tar.gz
+              mkdir -p /tmp/ncnn-src /tmp/ncnn-build
+              tar -xzf /tmp/ncnn.tar.gz -C /tmp/ncnn-src --strip-components=1
+              cd /tmp/ncnn-build
+              cmake /tmp/ncnn-src \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=/opt/ncnn \
+                -DBUILD_SHARED_LIBS=OFF \
+                -DNCNN_OPENMP=OFF \
+                -DNCNN_VULKAN=OFF \
+                -DNCNN_BUILD_TOOLS=OFF \
+                -DNCNN_BUILD_EXAMPLES=OFF \
+                -DNCNN_BUILD_TESTS=OFF \
+                -DNCNN_BUILD_BENCHMARK=OFF \
+                -DNCNN_SHARED_LIB=OFF \
+                -DNCNN_AVX=OFF \
+                -DNCNN_AVX2=OFF \
+                -DNCNN_AVX512=OFF \
+                -DNCNN_AVX_VNNI=OFF \
+                -DNCNN_FMA=OFF \
+                -DNCNN_F16C=OFF
+              make -j$(nproc)
+              make install
+              rm -rf /tmp/ncnn-src /tmp/ncnn-build /tmp/ncnn.tar.gz
+            fi
+
+            cd /src/tools/plate-guard-daemon
+            ls -lh prebuilt/models/yolo_v9_t_384.ncnn.param prebuilt/models/yolo_v9_t_384.ncnn.bin prebuilt/models/cct_xs_relu_v1.ncnn.param prebuilt/models/cct_xs_relu_v1.ncnn.bin
             make clean
-            make test
+            make test NCNN_DIR=/opt/ncnn
             echo "=== Binary info, PT_INTERP & DT_NEEDED ==="
             file build/plate-guard-daemon
             readelf -l build/plate-guard-daemon
@@ -44,7 +85,7 @@ jobs:
               echo "ERROR: Unexpected PT_INTERP (expected /lib/ld-linux-x86-64.so.2)!"
               exit 1
             fi
-            if readelf -d build/plate-guard-daemon | grep -qE "libstdc\+\+\.so|libgcc_s\.so|libz\.so"; then
+            if readelf -d build/plate-guard-daemon | grep -qE "libstdc\+\+\.so|libgcc_s\.so|libz\.so|libgomp\.so"; then
               echo "ERROR: Unexpected dynamic library dependency in plate-guard-daemon!"
               exit 1
             fi
