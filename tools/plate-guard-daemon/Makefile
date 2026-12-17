@@ -1,6 +1,6 @@
 CXX ?= g++
 NCNN_DIR ?= /opt/ncnn
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -pthread -Isrc -I$(NCNN_DIR)/include
+CXXFLAGS ?= -std=c++17 -O2 -fno-tree-vectorize -Wall -Wextra -pthread -Isrc -I$(NCNN_DIR)/include
 NCNN_LIBS ?= $(NCNN_DIR)/lib/libncnn.a
 LDFLAGS ?= -Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2 -static-libstdc++ -static-libgcc -pthread -ldl -lm
 TEST_LDFLAGS ?= -static-libstdc++ -static-libgcc -pthread -ldl -lm

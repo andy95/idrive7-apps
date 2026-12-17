@@ -33,7 +33,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/ncnn-install
-          key: ubuntu1804-ncnn-20261020-sse-noomp-v1
+          key: ubuntu1804-ncnn-20261020-sse-noomp-nomvec-v2
 
       - name: Build & test plate-guard-daemon in ubuntu:18.04 (glibc 2.27)
         run: |
@@ -54,6 +54,8 @@ jobs:
               cmake /tmp/ncnn-src \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX=/opt/ncnn \
+                -DCMAKE_C_FLAGS="-fno-tree-vectorize" \
+                -DCMAKE_CXX_FLAGS="-fno-tree-vectorize" \
                 -DBUILD_SHARED_LIBS=OFF \
                 -DNCNN_OPENMP=OFF \
                 -DNCNN_VULKAN=OFF \
@@ -85,7 +87,7 @@ jobs:
               echo "ERROR: Unexpected PT_INTERP (expected /lib/ld-linux-x86-64.so.2)!"
               exit 1
             fi
-            if readelf -d build/plate-guard-daemon | grep -qE "libstdc\+\+\.so|libgcc_s\.so|libz\.so|libgomp\.so"; then
+            if readelf -d build/plate-guard-daemon | grep -qE "libstdc\+\+\.so|libgcc_s\.so|libz\.so|libgomp\.so|libmvec\.so"; then
               echo "ERROR: Unexpected dynamic library dependency in plate-guard-daemon!"
               exit 1
             fi
