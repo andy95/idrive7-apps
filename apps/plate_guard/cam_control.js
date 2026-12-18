@@ -164,13 +164,14 @@ CameraController.prototype.setMode = function (mode) {
 
 CameraController.prototype.setEnabled = function (on) {
     var next = !!on;
-    if (this.enabled === next) return;
+    if (this.enabled === next) return Promise.resolve();
     this.enabled = next;
     if (!next) {
-        this.release();
+        return this.release();
     } else if (!this.stopped) {
-        this.tick();
+        return this.tick();
     }
+    return Promise.resolve();
 };
 
 CameraController.prototype.status = function () {
@@ -400,11 +401,17 @@ CameraController.prototype._requestIcamView = function (view) {
             });
 
     return ensureAttach.then(function (cookie) {
+        if (!self.enabled || self.stopped) {
+            return self._releaseIcam();
+        }
         var reqName = { cookie: cookie, desiredState: { application: 'DR_ACTIVE', mode: 'MODE_MOSAIK', perspective: view } };
         var reqNum = { cookie: cookie, desiredState: { application: CAM_WIRE.DR_ACTIVE, mode: CAM_WIRE.MODE_MOSAIK, perspective: view } };
         return self._icamCall('changeState', self.useWireNumbers ? reqNum : reqName).catch(function () {
             self.useWireNumbers = true;
             return self._icamCall('changeState', reqNum);
+        }).then(function (res) {
+            if (!self.enabled || self.stopped) return self._releaseIcam();
+            return res;
         });
     });
 };
@@ -424,7 +431,8 @@ CameraController.prototype.tick = function () {
     var self = this;
     if (self.stopped || self.busy) return Promise.resolve();
     if (!self.enabled) {
-        self.stateText = 'DISABLED';
+        self.stateText = 'STANDBY';
+        self.switchPending = false;
         self._notify();
         return Promise.resolve();
     }
@@ -456,6 +464,9 @@ CameraController.prototype.tick = function () {
         }
         return self._readState().then(function (s) {
             self.ecuText = formatCamState(s);
+            if (!self.enabled || self.stopped) {
+                return self.release();
+            }
 
             if (isNotReady(s)) {
                 self.stateText = 'ECU_INIT';
@@ -565,7 +576,10 @@ CameraController.prototype.release = function () {
         self.clearTimer(self.pollTimer);
         self.pollTimer = null;
     }
-    self.stateText = 'RELEASED';
+    self.switchPending = false;
+    self.dwellStartAt = 0;
+    self.lastSwitchAt = 0;
+    self.stateText = self.enabled ? 'RELEASED' : 'STANDBY';
     self._notify();
     return self._releaseIcam().then(function () {
         return self._releaseXv();

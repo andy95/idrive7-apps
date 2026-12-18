@@ -1,6 +1,7 @@
 'use strict';
 var assert = require('assert');
 var cc = require('../../apps/plate_guard/cam_control');
+var ps = require('../../apps/plate_guard/power_state');
 
 // 1. State predicates
 assert.strictEqual(cc.isFactoryView({ application: 'TOPREARVIEW', mode: 'BIRDSEYE_VIEW', perspective: 1 }), true);
@@ -147,6 +148,94 @@ ctrl.start().then(function () {
         assert.strictEqual(st.state, 'REQUESTING_XVIEW3D');
         assert.strictEqual(nativeCalls[0][0], 'getValue');
         assert.strictEqual(nativeCalls[1][1], 'changePerspective');
+    });
+}).then(function () {
+    // 4. PowerController + ignition PWF state + 3-minute stationary timeout + immediate camera release
+    var pNow = 100000;
+    var pwr = new ps.PowerController({ now: function () { return pNow; } });
+    // Boots in STANDBY before ignition
+    assert.strictEqual(pwr.evaluate().active, false);
+    assert.strictEqual(pwr.evaluate().mode, 'STANDBY');
+
+    // WOHNEN (5) = living without ignition -> remains STANDBY
+    pwr.updateCondition({ statusConditionVehicle: 5 });
+    assert.strictEqual(pwr.evaluate().active, false);
+    assert.strictEqual(pwr.evaluate().reason, 'postoj (WOHNEN)');
+
+    // Garage manual preview while WOHNEN -> ACTIVE for 3 min (180 s)
+    pwr.startManualPreview();
+    var mEv = pwr.evaluate();
+    assert.strictEqual(mEv.active, true);
+    assert.strictEqual(mEv.manualActive, true);
+    assert.strictEqual(mEv.manualRemainingSec, 180);
+
+    pNow += 181000; // > 3 minutes stationary -> auto timeout to STANDBY
+    var mExp = pwr.evaluate();
+    assert.strictEqual(mExp.active, false);
+    assert.strictEqual(mExp.mode, 'STANDBY');
+    assert.strictEqual(mExp.reason, 'limit 3 min');
+
+    // Car enters FAHREN (10) -> ACTIVE; then Ignition OFF (12 -> 5) -> immediate release of ICAM2Proxy!
+    pwr.updateCondition('FAHREN');
+    assert.strictEqual(pwr.evaluate().active, true);
+
+    var pCalls = [];
+    var pState = { application: 'DR_ACTIVE', mode: 'MODE_MOSAIK', perspective: 1 };
+    var pBuilders = {
+        buildAndInitTypedProxy: function (iface) {
+            if (iface.indexOf('ICAM2Proxy') >= 0) {
+                return Promise.resolve({
+                    currentState: { getValue: function () { return Promise.resolve(pState); } },
+                    clientAttach: function () { pCalls.push('attach'); return Promise.resolve({ cookie: 77 }); },
+                    changeState: function (a) { pCalls.push('chg:' + a.desiredState.perspective); return Promise.resolve(); },
+                    clientDetach: function (a) { pCalls.push('detach:' + a.cookie); return Promise.resolve(); }
+                });
+            }
+            return Promise.resolve({
+                CurrentState: { getValue: function () { return Promise.resolve(pState); } },
+                changePerspective: function () { return Promise.resolve(); }
+            });
+        }
+    };
+    var pCtrl = new cc.CameraController({
+        someipBuilders: pBuilders,
+        enabled: false,
+        now: function () { return pNow; },
+        setTimer: function () { return { id: 3 }; },
+        clearTimer: function () {}
+    });
+    return pCtrl.start().then(function () {
+        // Initially disabled -> did NOT attach
+        assert.strictEqual(pCtrl.status().state, 'STANDBY');
+        assert.strictEqual(pCalls.length, 0);
+
+        // Drive ON -> acquire camera cookie + set perspective
+        pState = { application: 'OFF', mode: 'FIXED_CAMERA', perspective: 0 };
+        return pCtrl.setEnabled(pwr.evaluate().active);
+    }).then(function () {
+        assert(pCalls.indexOf('attach') >= 0, 'expected attach in ' + JSON.stringify(pCalls));
+
+        // Ignition OFF (FAHRBEREITSCHAFT_BEENDEN = 12) -> immediately release camera (clientDetach)
+        pwr.updateCondition(12);
+        var offEv = pwr.evaluate();
+        assert.strictEqual(offEv.active, false);
+        return pCtrl.setEnabled(offEv.active);
+    }).then(function () {
+        assert.strictEqual(pCalls[pCalls.length - 1], 'detach:77');
+
+        // Fallback test when VehicleCondition signal unavailable (speed > 3 km/h -> active -> 15s grace -> STANDBY)
+        var fbNow = 500000;
+        var fb = new ps.PowerController({ now: function () { return fbNow; } });
+        fb.updateSpeed({ speedVehicleCentreOfGravity: Math.round(25 / 0.015625) });
+        assert.strictEqual(fb.evaluate().active, true);
+        assert.strictEqual(fb.evaluate().fallbackUsed, true);
+        fb.updateSpeed({ speedVehicleCentreOfGravity: 0 });
+        fbNow += 5000;
+        assert.strictEqual(fb.evaluate().active, true); // within 15s grace
+        fbNow += 11000;
+        assert.strictEqual(fb.evaluate().active, false);
+        assert.strictEqual(fb.evaluate().reason, 'brak ruchu');
+
         if (typeof print === 'function') print('test_cam_control.js: ALL PASSED');
         else console.log('test_cam_control.js: ALL PASSED');
     });

@@ -5,6 +5,7 @@
 #include "h264_meta.hpp"
 #include "ipc_server.hpp"
 #include "msdk_decoder.hpp"
+#include "power_watchdog.hpp"
 #include "preview_writer.hpp"
 #include "rtp_h264.hpp"
 
@@ -30,6 +31,21 @@ std::atomic<bool> g_stop{false};
 
 void handleSignal(int) {
     g_stop.store(true);
+}
+
+void installSignalHandlers() {
+    struct sigaction sa{};
+    sa.sa_handler = handleSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so poll() wakes cleanly on SIGTERM/SIGINT
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
+}
+
+int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 std::string extractJsonString(const std::string &line, const std::string &key) {
@@ -83,6 +99,8 @@ std::string jsonEscape(const std::string &s) {
 }
 
 struct RuntimeStats {
+    std::string powerMode = "STANDBY";
+    std::string standbyReason = "init";
     bool avbUp = false;
     bool msdkUp = false;
     uint32_t spsW = 0;
@@ -221,11 +239,16 @@ std::string buildOcrJson(const pg::PlateDetection &det, const std::string &cam, 
 std::string buildStatusJson(const RuntimeStats &st,
                             const pg::RtpStats &rtp,
                             const pg::DiagCapture &diag) {
+    const std::string camState = (st.powerMode != "ACTIVE")
+        ? "STANDBY"
+        : (rtp.accessUnits > 0 ? "RECEIVING" : (st.avbUp ? "WAITING_STREAM" : "AVB_UNAVAILABLE"));
     std::ostringstream oss;
     oss << "{\"type\":\"status\""
+        << ",\"powerMode\":\"" << jsonEscape(st.powerMode) << "\""
+        << ",\"standbyReason\":\"" << jsonEscape(st.standbyReason) << "\""
         << ",\"avbUp\":" << (st.avbUp ? "true" : "false")
         << ",\"msdkUp\":" << (st.msdkUp ? "true" : "false")
-        << ",\"cameraState\":\"" << (rtp.accessUnits > 0 ? "RECEIVING" : (st.avbUp ? "WAITING_STREAM" : "AVB_UNAVAILABLE")) << "\""
+        << ",\"cameraState\":\"" << camState << "\""
         << ",\"cameraMode\":\"" << jsonEscape(st.cameraMode) << "\""
         << ",\"activeCam\":\"" << jsonEscape(resolveFrameCam(st)) << "\""
         << ",\"switchPending\":" << (st.switchPending ? "true" : "false")
@@ -334,14 +357,12 @@ int main(int argc, char **argv) {
 
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::signal(SIGINT, handleSignal);
-    std::signal(SIGTERM, handleSignal);
-    std::signal(SIGPIPE, SIG_IGN);
+    installSignalHandlers();
     if (nice(10) < 0) {
         // non-fatal
     }
 
-    std::fprintf(stderr, "[pg-daemon] starting pid=%d sock=%s cap=%s\n",
+    std::fprintf(stderr, "[pg-daemon] starting pid=%d mode=STANDBY sock=%s cap=%s\n",
                  static_cast<int>(getpid()), socketPath.c_str(), captureDir.c_str());
 
     pg::IpcServer ipc(socketPath);
@@ -349,7 +370,7 @@ int main(int argc, char **argv) {
     if (!ipc.start(&ipcErr)) {
         std::fprintf(stderr, "[pg-daemon] IPC start warning: %s\n", ipcErr.c_str());
     } else {
-        std::fprintf(stderr, "[pg-daemon] IPC listening: %s\n", socketPath.c_str());
+        std::fprintf(stderr, "[pg-daemon] IPC listening (STANDBY): %s\n", socketPath.c_str());
     }
 
     std::mutex qMtx;
@@ -358,13 +379,41 @@ int main(int argc, char **argv) {
     constexpr size_t kMaxQueuePkts = 512;
 
     pg::AvbSource avb;
+    pg::MsdkDecoder decoder;
+    pg::AlprEngine alpr;
+    pg::TemporalPlateFilter temporalFilter;
+    pg::RtpH264Depacketizer rtp;
+    pg::DiagCapture diag(captureDir);
+    pg::PowerWatchdog watchdog;
+    std::atomic<int64_t> lastAvbPacketEpochMs{0};
+
     RuntimeStats stats;
+    stats.powerMode = "STANDBY";
+    stats.standbyReason = watchdog.reason();
+    stats.modelsDir = resolvedModelsDir;
     stats.previewPath = previewPath;
     stats.frontPreviewPath = deriveSiblingPath(previewPath, "preview_front.pgm");
     stats.rearPreviewPath = deriveSiblingPath(previewPath, "preview_rear.pgm");
+
     std::string avbErr;
+    std::string decErr;
+    std::string alprErr;
+    auto lastAvbRetry = std::chrono::steady_clock::now();
+    auto lastStatusBroadcast = std::chrono::steady_clock::now();
+    auto lastPreviewExport = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto lastAlprRun = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto switchSettleUntil = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto fpsWindowStart = std::chrono::steady_clock::now();
+    uint64_t fpsFrames = 0;
+
     auto startAvb = [&]() {
+        if (avb.isRunning()) {
+            stats.avbUp = true;
+            return;
+        }
+        avbErr.clear();
         stats.avbUp = avb.start(streamRole, [&](const uint8_t *data, size_t len) {
+            lastAvbPacketEpochMs.store(steadyNowMs(), std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(qMtx);
             if (pktQueue.size() >= kMaxQueuePkts) {
                 pktQueue.pop_front();
@@ -378,47 +427,93 @@ int main(int argc, char **argv) {
             stats.lastError.clear();
         }
     };
-    std::fprintf(stderr, "[pg-daemon] avb init role=%s...\n", streamRole.c_str());
-    startAvb();
-    std::fprintf(stderr, "[pg-daemon] avb up=%d err=%s\n", stats.avbUp ? 1 : 0, avbErr.c_str());
 
-    pg::MsdkDecoder decoder;
-    std::string decErr;
-    std::fprintf(stderr, "[pg-daemon] msdk init...\n");
-    stats.msdkUp = decoder.init(&decErr);
-    std::fprintf(stderr, "[pg-daemon] msdk up=%d err=%s\n", stats.msdkUp ? 1 : 0, decErr.c_str());
-    if (!stats.msdkUp && stats.lastError.empty()) {
-        stats.lastError = decErr;
-    }
+    auto enterActive = [&](const char *why) {
+        const bool wasActive = watchdog.isActive();
+        const int64_t nowMs = steadyNowMs();
+        watchdog.activate(nowMs);
+        stats.powerMode = "ACTIVE";
+        stats.standbyReason = watchdog.reason();
+        if (wasActive) return;
 
-    pg::AlprEngine alpr;
-    pg::TemporalPlateFilter temporalFilter;
-    std::string alprErr;
-    stats.modelsDir = resolvedModelsDir;
-    stats.alprReady = alpr.loadModels(resolvedModelsDir, &alprErr);
-    stats.alprError = alprErr;
-    std::fprintf(stderr, "[pg-daemon] ncnn alpr dir=%s ready=%d err=%s\n",
-                 resolvedModelsDir.c_str(), stats.alprReady ? 1 : 0, alprErr.c_str());
-    if (!stats.alprReady && !alprErr.empty()) {
-        stats.lastError = stats.lastError.empty() ? alprErr : (stats.lastError + "; " + alprErr);
-    }
+        lastAvbPacketEpochMs.store(0, std::memory_order_relaxed);
+        lastAvbRetry = std::chrono::steady_clock::now();
+        fpsWindowStart = lastAvbRetry;
+        fpsFrames = 0;
 
-    pg::RtpH264Depacketizer rtp;
-    pg::DiagCapture diag(captureDir);
+        if (!alpr.ready()) {
+            alprErr.clear();
+            stats.alprReady = alpr.loadModels(resolvedModelsDir, &alprErr);
+            stats.alprError = alprErr;
+            std::fprintf(stderr, "[pg-daemon] STANDBY -> ACTIVE (%s): ncnn ready=%d err=%s\n",
+                         why ? why : "cmd", stats.alprReady ? 1 : 0, alprErr.c_str());
+        } else {
+            std::fprintf(stderr, "[pg-daemon] STANDBY -> ACTIVE (%s)\n", why ? why : "cmd");
+        }
 
-    auto lastAvbRetry = std::chrono::steady_clock::now();
-    auto lastStatusBroadcast = std::chrono::steady_clock::now();
-    auto lastPreviewExport = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-    auto lastAlprRun = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-    auto switchSettleUntil = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-    auto fpsWindowStart = std::chrono::steady_clock::now();
-    uint64_t fpsFrames = 0;
+        if (!decoder.isReady()) {
+            decErr.clear();
+            stats.msdkUp = decoder.init(&decErr);
+            if (!stats.msdkUp && !decErr.empty()) stats.lastError = decErr;
+        } else {
+            stats.msdkUp = true;
+        }
+
+        startAvb();
+        std::fprintf(stderr, "[pg-daemon] active init: avb=%d msdk=%d alpr=%d err=%s\n",
+                     stats.avbUp ? 1 : 0, stats.msdkUp ? 1 : 0, stats.alprReady ? 1 : 0, stats.lastError.c_str());
+    };
+
+    auto enterStandby = [&](const std::string &reason) {
+        const bool wasActive = watchdog.isActive() || stats.avbUp || stats.msdkUp;
+        watchdog.forceStandby(reason);
+        stats.powerMode = "STANDBY";
+        stats.standbyReason = watchdog.reason();
+        diag.startCapture(0, "");
+        avb.stop();
+        stats.avbUp = false;
+        {
+            std::lock_guard<std::mutex> lk(qMtx);
+            pktQueue.clear();
+        }
+        rtp.reset();
+        decoder.close();
+        stats.msdkUp = false;
+        temporalFilter.reset();
+        stats.fps = 0.0;
+        stats.switchPending = false;
+        stats.snapshotPending = false;
+        stats.lastOcrPlate.clear();
+        stats.lastOcrCam.clear();
+        stats.lastOcrConf = 0.0;
+        lastAvbPacketEpochMs.store(0, std::memory_order_relaxed);
+        if (wasActive) {
+            std::fprintf(stderr, "[pg-daemon] ACTIVE -> STANDBY (powod=%s)\n", stats.standbyReason.c_str());
+        }
+    };
 
     while (!g_stop.load()) {
+        bool ipcNewClient = false;
+        bool ipcHadCmd = false;
+        bool forceStatusPush = false;
+
         // 1. Poll IPC commands
         ipc.poll([&](const std::string &cmd) {
             std::string op = extractJsonString(cmd, "op");
-            if (op == "capture") {
+            if (op == "active" || op == "resume") {
+                enterActive(op.c_str());
+                forceStatusPush = true;
+            } else if (op == "heartbeat") {
+                watchdog.onHeartbeat(steadyNowMs());
+            } else if (op == "ping") {
+                watchdog.onHeartbeat(steadyNowMs());
+                forceStatusPush = true;
+            } else if (op == "standby") {
+                std::string rsn = extractJsonString(cmd, "reason");
+                enterStandby(rsn.empty() ? "zaplon OFF" : rsn);
+                forceStatusPush = true;
+            } else if (op == "capture") {
+                if (!watchdog.isActive()) return;
                 int cnt = extractJsonInt(cmd, "count", 6);
                 std::string tag = extractJsonString(cmd, "tag");
                 if (tag.empty()) tag = stats.cameraMode;
@@ -455,11 +550,32 @@ int main(int argc, char **argv) {
                 int iv = extractJsonInt(cmd, "intervalMs", static_cast<int>(stats.previewIntervalMs));
                 if (iv >= 350 && iv <= 5000) stats.previewIntervalMs = static_cast<uint32_t>(iv);
             } else if (op == "snapshot") {
-                stats.snapshotPending = true;
+                if (watchdog.isActive()) stats.snapshotPending = true;
             }
-        });
+        }, &ipcNewClient, &ipcHadCmd);
 
-        // 2. Retry AVB connection periodically if not up yet
+        if (ipcNewClient || forceStatusPush || (ipcHadCmd && !watchdog.isActive())) {
+            ipc.broadcast(buildStatusJson(stats, rtp.stats(), diag));
+        }
+
+        // STANDBY path: zero AVB/MSDK/NCNN/flash activity; passive kernel poll() sleep (~0% CPU)
+        if (!watchdog.isActive()) {
+            ipc.waitEvents(15000);
+            continue;
+        }
+
+        // ACTIVE path: sync AVB timestamp & evaluate heartbeat/AVB watchdogs
+        const int64_t avbMs = lastAvbPacketEpochMs.load(std::memory_order_relaxed);
+        if (avbMs > watchdog.lastAvbPacketMs()) {
+            watchdog.onAvbPacket(avbMs);
+        }
+        if (watchdog.evaluate(steadyNowMs())) {
+            enterStandby(watchdog.reason());
+            ipc.broadcast(buildStatusJson(stats, rtp.stats(), diag));
+            continue;
+        }
+
+        // 2. Retry AVB connection periodically while ACTIVE if not up yet
         auto now = std::chrono::steady_clock::now();
         if (!stats.avbUp && std::chrono::duration_cast<std::chrono::seconds>(now - lastAvbRetry).count() >= 5) {
             lastAvbRetry = now;
@@ -659,14 +775,18 @@ int main(int argc, char **argv) {
             });
         }
 
-        // 4. Broadcast status every 500 ms
+        // 4. Broadcast status every 500 ms (or immediately when state changed)
         now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatusBroadcast).count() >= 500) {
+        if (!forceStatusPush && !ipcNewClient &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatusBroadcast).count() >= 500) {
             lastStatusBroadcast = now;
             ipc.broadcast(buildStatusJson(stats, rtp.stats(), diag));
+        } else if (forceStatusPush || ipcNewClient) {
+            lastStatusBroadcast = now;
         }
     }
 
+    std::fprintf(stderr, "[pg-daemon] stopping cleanly (signal)\n");
     avb.stop();
     decoder.close();
     ipc.stop();

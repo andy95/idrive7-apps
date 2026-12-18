@@ -15,7 +15,6 @@ const mgu = require('./kit/mgu');
 const G = require('./kit/gauges');
 const { withAlpha } = require('./kit/canvas');
 const { makeLayer, dropLayer } = require('./kit/record');
-const Car = require('./kit/car');
 const pack = require('./kit/pack');
 const signalsLib = require('./kit/signals');
 const {
@@ -25,6 +24,7 @@ const {
     isValidPolishPlateFormat
 } = require('./plate_matcher');
 const { CameraController } = require('./cam_control');
+const { PowerController } = require('./power_state');
 const { parsePgmBuffer, drawPgmRle, buildDemoPreview } = require('./preview_pgm');
 const { createAudioAlerter } = require('./sound_alert');
 
@@ -100,6 +100,16 @@ function createService(bg) {
         dbSource: 'brak',
         dbSyncedAt: '-',
         dbSha: '-',
+        powerMode: 'STANDBY',
+        standbyReason: 'init',
+        daemonPowerMode: 'STANDBY',
+        daemonStandbyReason: 'init',
+        vehicleCondition: null,
+        vehicleConditionLabel: 'OCZEKUJE',
+        manualRemainingSec: 0,
+        carSpeedKmh: 0,
+        carSignalPresent: false,
+        serviceStartedAt: Date.now(),
         daemonConnected: false,
         daemonStatus: 'Oczekuje na daemon plate-guard-daemon',
         avbUp: false,
@@ -307,9 +317,16 @@ function createService(bg) {
 
     let daemonSock = null;
     let daemonTimer = null;
+    let powerTimer = null;
     let lastPreviewSent = null;
     let lastSpeedSent = -1;
     let lastActiveCamSent = '';
+    let lastPowerActiveSent = null;
+    let lastHeartbeatSentAt = 0;
+    let lastAvbRetryAt = 0;
+    const powerCtrl = new PowerController({
+        bgScanEnabled: settings.get('bgScan') !== false
+    });
     function sendToDaemon(obj) {
         if (!daemonSock || daemonSock.destroyed || !state.daemonConnected) return false;
         try {
@@ -318,6 +335,60 @@ function createService(bg) {
         } catch (e) {
             return false;
         }
+    }
+
+    function pushDaemonActiveConfig() {
+        sendToDaemon({ op: 'mode', cameraMode: settings.get('cameraMode') || 'front_rear' });
+        sendToDaemon({ op: 'ocrConfig', requiredStreak: settings.get('ocrStreak') || 3 });
+        if (state.icamStatus && state.icamStatus.activeCam) {
+            sendToDaemon({ op: 'activeCam', camera: state.icamStatus.activeCam, pending: !!state.icamStatus.switchPending });
+        }
+        if (lastPreviewSent) {
+            sendToDaemon({
+                op: 'preview',
+                enabled: !!lastPreviewSent.enabled,
+                intervalMs: lastPreviewSent.intervalMs || 900,
+                zoom: !!lastPreviewSent.zoom
+            });
+        }
+    }
+
+    function syncPowerState() {
+        const ev = powerCtrl.evaluate();
+        const now = Date.now();
+        state.powerMode = ev.mode;
+        state.standbyReason = ev.reason;
+        state.vehicleCondition = ev.condition;
+        state.vehicleConditionLabel = ev.conditionLabel;
+        state.manualRemainingSec = ev.manualRemainingSec;
+
+        if (ev.active) {
+            if (!camCtrl.enabled) camCtrl.setEnabled(true);
+            if (state.daemonConnected) {
+                const needWake = lastPowerActiveSent !== true ||
+                    (state.daemonPowerMode !== 'ACTIVE' &&
+                     (state.daemonStandbyReason !== 'brak AVB' ||
+                      (state.icamStatus && state.icamStatus.state === 'ACTIVE' && (now - lastAvbRetryAt >= 8000))));
+                if (needWake) {
+                    lastAvbRetryAt = now;
+                    lastPowerActiveSent = true;
+                    sendToDaemon({ op: 'active' });
+                    pushDaemonActiveConfig();
+                    lastHeartbeatSentAt = now;
+                } else if (now - lastHeartbeatSentAt >= 2500) {
+                    lastHeartbeatSentAt = now;
+                    sendToDaemon({ op: 'heartbeat' });
+                }
+            }
+        } else {
+            if (camCtrl.enabled) camCtrl.setEnabled(false);
+            if (lastPowerActiveSent !== false && state.daemonConnected) {
+                lastPowerActiveSent = false;
+                sendToDaemon({ op: 'standby', reason: ev.reason });
+            }
+            if (lastPowerActiveSent === null) lastPowerActiveSent = false;
+        }
+        return ev;
     }
 
     function refreshBootDiag() {
@@ -355,19 +426,9 @@ function createService(bg) {
             sock.on('connect', () => {
                 state.daemonConnected = true;
                 state.daemonStatus = 'Polaczono z daemonem AVB/MSDK/ALPR';
-                sendToDaemon({ op: 'mode', cameraMode: settings.get('cameraMode') || 'front_rear' });
-                sendToDaemon({ op: 'ocrConfig', requiredStreak: settings.get('ocrStreak') || 3 });
-                if (state.icamStatus && state.icamStatus.activeCam) {
-                    sendToDaemon({ op: 'activeCam', camera: state.icamStatus.activeCam, pending: !!state.icamStatus.switchPending });
-                }
-                if (lastPreviewSent) {
-                    sendToDaemon({
-                        op: 'preview',
-                        enabled: !!lastPreviewSent.enabled,
-                        intervalMs: lastPreviewSent.intervalMs || 900,
-                        zoom: !!lastPreviewSent.zoom
-                    });
-                }
+                lastPowerActiveSent = null;
+                pushDaemonActiveConfig();
+                syncPowerState();
             });
             sock.on('data', (chunk) => {
                 buf += chunk;
@@ -380,6 +441,8 @@ function createService(bg) {
                         const msg = JSON.parse(line);
                         if (msg.type === 'status') {
                             state.daemonConnected = true;
+                            if (msg.powerMode) state.daemonPowerMode = msg.powerMode;
+                            if (msg.standbyReason != null) state.daemonStandbyReason = msg.standbyReason || '';
                             state.avbUp = !!msg.avbUp;
                             state.msdkUp = !!msg.msdkUp;
                             state.cameraState = msg.cameraState || state.cameraState;
@@ -479,7 +542,7 @@ function createService(bg) {
             ? (iface, inst) => signalsLib.proxy(iface, inst)
             : null,
         cameraMode: settings.get('cameraMode') || 'front_rear',
-        enabled: settings.get('bgScan') !== false,
+        enabled: false,
         onChange: (st) => {
             state.icamStatus = st;
             const key = String(st.activeCam || 'front') + ':' + (st.switchPending ? '1' : '0');
@@ -495,8 +558,56 @@ function createService(bg) {
             connectDaemon();
             daemonTimer = setInterval(connectDaemon, 5000);
             if (daemonTimer.unref) daemonTimer.unref();
+
+            if (bg.signals && typeof bg.signals.watch === 'function') {
+                bg.signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
+                    VehicleCondition: (v) => {
+                        state.carSignalPresent = true;
+                        if (powerCtrl.updateCondition(v)) syncPowerState();
+                    }
+                }, log, { pollMs: 2000 }).then((s) => {
+                    if (s && !s.error && s.available) powerCtrl.setConditionAvailable(true);
+                    if (s && s.error) log.warn('VehicleCondition: ' + s.error);
+                });
+
+                bg.signals.watch('de.bmw.infotainment.vehicle.Vehicle2', '1', {
+                    statusCarSpeed2: (v) => {
+                        state.carSignalPresent = true;
+                        if (powerCtrl.updateSpeed(v)) {
+                            state.carSpeedKmh = powerCtrl.speedKmh || 0;
+                            syncPowerState();
+                        }
+                    }
+                }, log, { pollMs: 2000 }).then((s) => {
+                    if (s && s.error) log.warn('Vehicle2: ' + s.error);
+                });
+
+                bg.signals.watch('de.bmw.infotainment.lifecycle.lifecycle.Lifecycle', 'Front', {
+                    powerStateDetailed: (v) => {
+                        powerCtrl.updateLifecycle(v);
+                        syncPowerState();
+                    }
+                }, log).catch(() => {});
+            }
+
+            syncPowerState();
+            powerTimer = setInterval(syncPowerState, 1000);
+            if (powerTimer.unref) powerTimer.unref();
+
             camCtrl.start().catch((e) => log.warn('camCtrl start: ' + (e && e.message || e)));
         }, 2000);
+    }
+
+    function shutdownCleanly(why) {
+        try { powerCtrl.stopManualPreview(why || 'zamkniecie'); } catch (ignore) { /* ok */ }
+        try { sendToDaemon({ op: 'standby', reason: why || 'zamkniecie MGU' }); } catch (ignore) { /* ok */ }
+        try { camCtrl.stop(); } catch (ignore) { /* ok */ }
+        if (powerTimer) { clearInterval(powerTimer); powerTimer = null; }
+        if (daemonTimer) { clearInterval(daemonTimer); daemonTimer = null; }
+    }
+
+    if (bg.app && typeof bg.app.on === 'function') {
+        bg.app.on('shutdown', () => shutdownCleanly('zamkniecie MGU'));
     }
 
     loadDatabase();
@@ -511,7 +622,8 @@ function createService(bg) {
             sendToDaemon({ op: 'mode', cameraMode: val || 'front_rear' });
         }
         if (k === 'bgScan') {
-            camCtrl.setEnabled(val !== false);
+            powerCtrl.setBgScan(val !== false);
+            syncPowerState();
         }
     });
 
@@ -519,10 +631,29 @@ function createService(bg) {
         db,
         state,
         camCtrl,
+        powerCtrl,
+        syncPowerState,
         loadDatabase,
         connectDaemon,
         processOcrReading,
         startDaemonsLater,
+        shutdownCleanly,
+        startManualPreview() {
+            powerCtrl.startManualPreview();
+            return syncPowerState();
+        },
+        stopManualPreview() {
+            powerCtrl.stopManualPreview('reczny standby');
+            return syncPowerState();
+        },
+        setUiVisible(visible) {
+            powerCtrl.setUiVisible(visible);
+            return syncPowerState();
+        },
+        carPresent() {
+            return state.carSignalPresent || state.daemonConnected || state.daemonBinExists ||
+                state.daemonSockExists || state.icamStatus.icamLink === 'ok' || state.icamStatus.xvLink === 'ok';
+        },
         requestCapture(count) {
             return sendToDaemon({
                 op: 'capture',
@@ -584,10 +715,18 @@ mgu.run({
 
         try {
             const svc = ctx.background || await background(ctx);
-            const car = new Car(ctx, ['speed']);
             const TABS = ['MONITOR', 'PODGLAD', 'HISTORIA', 'BAZA I OPCJE'];
             let activeTab = 0;
             let lastDemoTick = 0;
+
+            if (ui && typeof ui.onVisible === 'function') {
+                ui.onVisible((name, v) => {
+                    if (name === 'MAIN') svc.setUiVisible(v);
+                });
+                svc.setUiVisible(!!(typeof ui.isVisible === 'function' && ui.isVisible('MAIN')));
+            } else {
+                svc.setUiVisible(true);
+            }
 
             // Preview state for PODGLAD tab
             let previewPaused = false;
@@ -757,6 +896,9 @@ mgu.run({
 
             function togglePreviewPause() {
                 previewPaused = !previewPaused;
+                if (!previewPaused && settings.get('demo') !== 'on') {
+                    svc.startManualPreview();
+                }
                 if (svc.state.daemonConnected) {
                     svc.setPreviewEnabled(activeTab === 1 && !previewPaused, 900, previewZoom);
                 }
@@ -797,6 +939,7 @@ mgu.run({
                 if (!st.daemonConnected && st.daemonSockExists) {
                     svc.connectDaemon();
                 }
+                svc.startManualPreview();
                 if (st.daemonConnected) {
                     const curSeq = st.previewSeq || 0;
                     snapshotWaitSeq = curSeq;
@@ -831,22 +974,29 @@ mgu.run({
                 }
             }
 
-            const flipNext = () => { activeTab = (activeTab + 1) % TABS.length; updateBarButtons(); render(); };
-            const flipPrev = () => { activeTab = (activeTab + TABS.length - 1) % TABS.length; updateBarButtons(); render(); };
+            const enterTab = (idx) => {
+                activeTab = idx;
+                if (activeTab === 1 && !previewPaused && settings.get('demo') !== 'on') {
+                    const ev = svc.syncPowerState();
+                    if (!ev.active) svc.startManualPreview();
+                }
+                updateBarButtons();
+                render();
+            };
+            const flipNext = () => enterTab((activeTab + 1) % TABS.length);
+            const flipPrev = () => enterTab((activeTab + TABS.length - 1) % TABS.length);
             ui.onClick('BTN_PAGE', flipNext);
             ui.onClick('BTN_PREV', flipPrev);
             ctx.onTab((i) => {
                 if (i >= 0 && i < TABS.length && i !== activeTab) {
-                    activeTab = i;
-                    updateBarButtons();
-                    render();
+                    enterTab(i);
                 }
             });
 
             ui.onClick('BTN_ACTION', () => {
-                const speed = car.data().speed || 48;
+                const speed = svc.state.carSpeedKmh || 48;
                 if (activeTab === 0) {
-                    if (svc.state.daemonConnected) svc.requestCapture(6);
+                    if (svc.state.daemonConnected && svc.state.powerMode === 'ACTIVE') svc.requestCapture(6);
                     else svc.triggerDemoAlert(speed);
                 } else if (activeTab === 1) {
                     togglePreviewPause();
@@ -865,8 +1015,8 @@ mgu.run({
             ctx.onTap((x, y) => {
                 // On Tab 0 (MONITOR), tapping the diagnostic capture status card triggers 6-frame PNG capture
                 if (activeTab === 0 && x >= 36 && x <= 800 && y >= 318 && y <= 490) {
-                    if (svc.state.daemonConnected) svc.requestCapture(6);
-                    else svc.triggerDemoAlert(car.data().speed || 48);
+                    if (svc.state.daemonConnected && svc.state.powerMode === 'ACTIVE') svc.requestCapture(6);
+                    else svc.triggerDemoAlert(svc.state.carSpeedKmh || 48);
                     render();
                 } else if (activeTab === 1 && x >= 34 && x <= 962 && y >= 112 && y <= 454) {
                     // On Tab 1 (PODGLAD), tapping the preview frame grabs one fresh frame
@@ -884,18 +1034,25 @@ mgu.run({
 
                 G.panel(cv, t, 16, topY, leftW, h, 'DIAGNOSTYKA I SKANER ALPR/OCR (ETAP 2)');
 
-                const daemonCol = st.daemonConnected ? (st.packets > 0 ? GO : M_CYAN) : (isDemo ? M_CYAN : WARN);
-                const daemonTxt = st.daemonConnected
-                    ? (st.packets > 0 ? 'AKTYWNY ALPR + AVB + MSDK' : 'POLACZONO (OCZEKUJE NA AVB)')
-                    : (isDemo ? 'SYMULACJA DEMO (BRAK DAEMONA)' : 'BRAK DAEMONA plate-guard-daemon');
+                const isPowerActive = (st.powerMode === 'ACTIVE');
+                const daemonCol = !st.daemonConnected
+                    ? (isDemo ? M_CYAN : WARN)
+                    : (!isPowerActive ? M_CYAN : (st.packets > 0 ? GO : M_CYAN));
+                const effectiveReason = !isPowerActive
+                    ? (st.standbyReason || 'zaplon OFF')
+                    : ((st.daemonConnected && st.daemonPowerMode === 'STANDBY') ? (st.daemonStandbyReason || 'standby') : (st.standbyReason || 'aktywny'));
+                const pwrBanner = !st.daemonConnected
+                    ? (isDemo ? 'TRYB DEMO (BEZ DAEMONA)' : 'BRAK DAEMONA plate-guard-daemon')
+                    : ((isPowerActive && st.daemonPowerMode === 'ACTIVE')
+                        ? ('ZASILANIE: AKTYWNE (' + effectiveReason + ')')
+                        : ('ZASILANIE: STANDBY (powod: ' + effectiveReason + ')'));
 
                 cv.roundRect(36, topY + 54, leftW - 40, 82, 8, withAlpha(daemonCol, 0.14));
                 cv.strokeRoundRect(36, topY + 54, leftW - 40, 82, 8, 1.5, daemonCol);
-                cv.text('DAEMON AVB:', 54, topY + 80, 18, t.dim, { font: 'bold' });
-                cv.text(daemonTxt, 195, topY + 80, 20, daemonCol, { font: 'bold' });
+                cv.text(pwrBanner.slice(0, 56), 54, topY + 80, 19, daemonCol, { font: 'bold' });
                 const camLabel = st.icamStatus.activeCam ? (' [' + String(st.icamStatus.activeCam).toUpperCase() + ']') : '';
-                cv.text('ECU: ' + st.icamStatus.state + camLabel + ' (' + st.icamStatus.ecu + ', ' + st.icamStatus.via + ') | ' + Math.round(speed) + ' km/h', 54, topY + 105, 16, t.text);
-                cv.text('ICAM: ' + (st.icamStatus.icamErr || st.icamStatus.icamLink || '-') + '  |  XV: ' + (st.icamStatus.xvErr || st.icamStatus.xvLink || '-'),
+                cv.text('PWF: ' + (st.vehicleConditionLabel || '-') + ' | ECU: ' + st.icamStatus.state + camLabel + ' (' + st.icamStatus.ecu + ') | ' + Math.round(speed) + ' km/h', 54, topY + 105, 15, t.text);
+                cv.text('Daemon:' + st.daemonPowerMode + ' AVB:' + (st.avbUp ? 'OK' : 'OFF') + ' MSDK:' + (st.msdkUp ? 'OK' : 'OFF') + ' | ICAM:' + (st.icamStatus.icamLink || '-') + ' XV:' + (st.icamStatus.xvLink || '-'),
                     54, topY + 127, 14, (st.icamStatus.icamLink === 'ok' || st.icamStatus.xvLink === 'ok') ? GO : WARN);
 
                 // Telemetry boxes: Resolution / FPS and SEI / Perspectives
@@ -983,7 +1140,14 @@ mgu.run({
                 }
 
                 cv.text('BEZPIECZENSTWO I REGULY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
-                cv.text('- Ustepowanie PDC/360: AKTYWNE | Limit CPU daemona: 35%', rx + 24, topY + 370, 19, t.text);
+                G.button(cv, t, rx + rw - 216, topY + 314, 194, 30,
+                    st.manualRemainingSec > 0 ? ('Standby (' + st.manualRemainingSec + 's)') : (isPowerActive ? 'Wymus Standby' : 'Garaz 3 min'),
+                    () => {
+                        if (st.manualRemainingSec > 0 || isPowerActive) svc.stopManualPreview();
+                        else svc.startManualPreview();
+                        render();
+                    }, { key: 'pg_pwr_btn', primary: st.manualRemainingSec > 0, color: isPowerActive ? WARN : M_CYAN });
+                cv.text('- Auto-Standby PWF: ' + (st.vehicleConditionLabel || '-') + ' | Garaz limit: 3 min | PDC/360: OK', rx + 24, topY + 370, 18, t.text);
                 cv.text('- Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Seria NCNN:' + (settings.get('ocrStreak') || 3) + ' UI:' + (settings.get('confirmFrames') || 1), rx + 24, topY + 402, 18, t.text);
                 cv.text('- Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
@@ -1044,8 +1208,13 @@ mgu.run({
                 if (previewPaused) {
                     badgeTxt = 'PAUZA - ZAMROZONA';
                     badgeCol = CRIT;
+                } else if (st.daemonConnected && st.powerMode !== 'ACTIVE') {
+                    badgeTxt = 'STANDBY (' + (st.standbyReason || 'postoj') + ')';
+                    badgeCol = WARN;
                 } else if (st.daemonConnected && mainSlot && !mainSlot.isDemo) {
-                    badgeTxt = previewZoom ? 'LIVE ZOOM 1:1' : 'NA ZYWO';
+                    badgeTxt = st.manualRemainingSec > 0
+                        ? ('GARAZ ' + st.manualRemainingSec + 's')
+                        : (previewZoom ? 'LIVE ZOOM 1:1' : 'NA ZYWO');
                     badgeCol = GO;
                 } else if (!st.daemonConnected && isDemo) {
                     badgeTxt = previewZoom ? 'DEMO ZOOM 1:1' : 'DEMO SYMULACJA';
@@ -1124,7 +1293,9 @@ mgu.run({
                     }
                 } else {
                     const msg = st.daemonConnected
-                        ? (st.avbUp ? (st.previewReadErr || 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...') : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS')
+                        ? (st.powerMode !== 'ACTIVE'
+                            ? ('TRYB STANDBY (' + (st.standbyReason || 'zaplon OFF') + ') - ZLAP ABY WLACZYC')
+                            : (st.avbUp ? (st.previewReadErr || 'OCZEKIWANIE NA PIERWSZA KLATKE H.264 / MSDK...') : 'AVB NIEAKTYWNE - SPRAWDZ KAMERY / ZAPIS'))
                         : 'OCZEKIWANIE NA OBRAZ DEMO...';
                     cv.text(msg.slice(0, 72), frameX + frameW / 2, frameY + 120, 18, WARN, { align: 'center', font: 'bold' });
                 }
@@ -1321,14 +1492,12 @@ mgu.run({
                 try {
                     const t = ctx.theme();
                     const cv = ctx.canvas(W, H).clear(t.bg);
-                    const d = car.data();
-                    const hasRealContext = svc.state.daemonConnected || svc.state.daemonBinExists || svc.state.daemonSockExists ||
-                        svc.state.icamStatus.icamLink === 'ok' || svc.state.icamStatus.xvLink === 'ok';
+                    const hasRealContext = svc.carPresent();
                     const isDemo = settings.get('demo') === 'on' ||
-                        (settings.get('demo') === 'auto' && d.demo && !car.carPresent() && !hasRealContext);
-                    const speed = G.isNum(d.speed) ? d.speed : (isDemo ? 54 : 0);
-                    if (svc.state.daemonConnected && G.isNum(d.speed)) {
-                        svc.updateSpeed(d.speed);
+                        (settings.get('demo') === 'auto' && !hasRealContext && (Date.now() - svc.state.serviceStartedAt > 5000));
+                    const speed = isDemo ? 54 : svc.state.carSpeedKmh;
+                    if (svc.state.daemonConnected && svc.state.powerMode === 'ACTIVE') {
+                        svc.updateSpeed(speed);
                     }
 
                     if (isDemo && !svc.state.daemonConnected && Date.now() - lastDemoTick > 4500) {
@@ -1344,7 +1513,13 @@ mgu.run({
 
                     const badges = [];
                     if (isDemo) badges.push({ text: 'DEMO', color: 'accent' });
-                    if (svc.state.daemonConnected) badges.push({ text: svc.state.packets > 0 ? 'AVB LIVE' : 'DAEMON OK', color: svc.state.packets > 0 ? GO : M_CYAN });
+                    if (svc.state.daemonConnected) {
+                        const isDaemonAct = svc.state.powerMode === 'ACTIVE' && svc.state.daemonPowerMode === 'ACTIVE';
+                        badges.push({
+                            text: isDaemonAct ? (svc.state.packets > 0 ? 'AVB LIVE' : 'AKTYWNY') : 'STANDBY',
+                            color: isDaemonAct ? (svc.state.packets > 0 ? GO : M_CYAN) : WARN
+                        });
+                    }
                     badges.push({ text: svc.db.count + ' AUT', color: GO });
                     if (svc.state.activeAlert && Date.now() < svc.state.activeAlertUntil) {
                         badges.push({ text: 'ALERT: ' + svc.state.activeAlert.plate, color: CRIT });

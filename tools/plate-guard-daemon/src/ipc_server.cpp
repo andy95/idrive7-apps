@@ -72,13 +72,32 @@ void IpcServer::stop() {
     if (!socketPath_.empty()) unlink(socketPath_.c_str());
 }
 
-void IpcServer::poll(const CommandHandler &onCmd) {
+bool IpcServer::waitEvents(int timeoutMs) {
+    if (listenFd_ < 0) return false;
+    std::vector<pollfd> fds;
+    fds.reserve(1 + clients_.size());
+    fds.push_back({listenFd_, POLLIN, 0});
+    for (const auto &c : clients_) {
+        if (c.fd >= 0) fds.push_back({c.fd, POLLIN, 0});
+    }
+    int rc = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), timeoutMs);
+    if (rc <= 0) return false;
+    for (const auto &p : fds) {
+        if (p.revents & (POLLIN | POLLERR | POLLHUP)) return true;
+    }
+    return false;
+}
+
+void IpcServer::poll(const CommandHandler &onCmd, bool *outNewClient, bool *outHadCmd) {
+    if (outNewClient) *outNewClient = false;
+    if (outHadCmd) *outHadCmd = false;
     if (listenFd_ < 0) return;
 
     while (clients_.size() < 8) {
         int cfd = accept4(listenFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) break;
         clients_.push_back({cfd, {}});
+        if (outNewClient) *outNewClient = true;
     }
 
     char buf[2048];
@@ -91,7 +110,10 @@ void IpcServer::poll(const CommandHandler &onCmd) {
             while ((pos = clients_[i].inBuf.find('\n')) != std::string::npos) {
                 std::string line = clients_[i].inBuf.substr(0, pos);
                 clients_[i].inBuf.erase(0, pos + 1);
-                if (!line.empty() && onCmd) onCmd(line);
+                if (!line.empty() && onCmd) {
+                    if (outHadCmd) *outHadCmd = true;
+                    onCmd(line);
+                }
             }
             i++;
         } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {

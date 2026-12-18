@@ -3,6 +3,7 @@
 #include "../src/diag_capture.hpp"
 #include "../src/h264_meta.hpp"
 #include "../src/png_writer.hpp"
+#include "../src/power_watchdog.hpp"
 #include "../src/preview_writer.hpp"
 #include "../src/rtp_h264.hpp"
 
@@ -348,6 +349,49 @@ void testNcnnAlprEndToEnd() {
     std::printf("  testNcnnEndToEnd1280x480: OK (3x confirmed AD799KB)\n");
 }
 
+void testPowerWatchdog() {
+    pg::PowerWatchdog wd(12000, 7000);
+    // 1. Boots in STANDBY ("init") and ignores stray heartbeats while sleeping
+    assert(!wd.isActive());
+    assert(wd.mode() == pg::PowerMode::Standby);
+    assert(wd.reason() == "init");
+    wd.onHeartbeat(1000);
+    assert(!wd.isActive());
+    assert(!wd.evaluate(20000));
+
+    // 2. Wake on explicit active + stays alive with heartbeats & AVB packets
+    wd.activate(10000);
+    assert(wd.isActive());
+    assert(wd.reason() == "aktywny");
+    wd.onAvbPacket(12000);
+    wd.onHeartbeat(15000);
+    wd.onAvbPacket(16000);
+    assert(!wd.evaluate(18000));
+    assert(wd.isActive());
+
+    // 3. AVB stall for >= 7000 ms triggers Standby ("brak AVB")
+    assert(wd.evaluate(23000));
+    assert(!wd.isActive());
+    assert(wd.reason() == "brak AVB");
+
+    // 4. Re-activate, keep AVB flowing, drop heartbeats >= 12000 ms -> Standby ("brak heartbeat")
+    wd.activate(30000);
+    assert(wd.isActive());
+    wd.onAvbPacket(41000);
+    assert(!wd.evaluate(41500));
+    assert(wd.evaluate(42000));
+    assert(!wd.isActive());
+    assert(wd.reason() == "brak heartbeat");
+
+    // 5. Explicit standby command ("zaplon OFF")
+    wd.activate(50000);
+    assert(wd.isActive());
+    wd.forceStandby("zaplon OFF");
+    assert(!wd.isActive());
+    assert(wd.reason() == "zaplon OFF");
+    std::printf("  testPowerWatchdog: OK (boot STANDBY, wake, 7s brak AVB, 12s brak heartbeat, zaplon OFF)\n");
+}
+
 } // namespace
 
 int main() {
@@ -358,6 +402,7 @@ int main() {
     testPreviewPgm();
     testPolishPlateValidator();
     testTemporalFilter();
+    testPowerWatchdog();
     testNcnnAlprEndToEnd();
     std::printf("All plate-guard-daemon C++ unit tests passed.\n");
     return 0;

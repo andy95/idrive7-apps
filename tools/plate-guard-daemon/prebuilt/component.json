@@ -1,7 +1,7 @@
 {
   "id": "plate-guard-daemon",
   "kind": "tool",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "title": "Plate Guard AVB/OCR Daemon",
   "description": "Natywny daemon AVB + Intel MSDK + dwuetapowy NCNN ALPR/OCR (YOLOv9-t + CCT-XS ReLU) dla Plate Guard.",
   "optional": true,
