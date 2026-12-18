@@ -213,6 +213,33 @@ void rgbToYuv420pNv12(const uint8_t *rgb, uint32_t w, uint32_t h,
     }
 }
 
+void testPolishPlateValidator() {
+    // Positives: 8-char 3-letter counties, A/X new prefixes, H/U/V/I/J/M/Y, 5-7 char formats
+    const char *positives[] = {
+        "WPR12345", "WWL1234A", "WPI1A234", "AA12345", "XA12345",
+        "WA3911L", "BI1888E", "AD799KB", "KRW301", "HPL1234", "UAB1234", "W012345"
+    };
+    for (const char *p : positives) {
+        if (!pg::isValidPolishPlateStrict(p)) {
+            std::fprintf(stderr, "Validator should accept %s!\n", p);
+            assert(false);
+        }
+    }
+
+    // Negatives: 'Q' anywhere, invalid 8-char prefixes (digit at pos 1/2/3), garbage structures
+    const char *negatives[] = {
+        "KM44ND6Q", "W945PW4P", "IQ14Y12", "WAQ1234", "ABCDE123", "1234567", "AAAAAAA", "A123"
+    };
+    for (const char *p : negatives) {
+        if (pg::isValidPolishPlateStrict(p)) {
+            std::fprintf(stderr, "Validator should reject %s!\n", p);
+            assert(false);
+        }
+    }
+    std::printf("  testPolishPlateValidator: OK (%zu pos, %zu neg)\n",
+                sizeof(positives) / sizeof(positives[0]), sizeof(negatives) / sizeof(negatives[0]));
+}
+
 void testTemporalFilter() {
     pg::TemporalPlateFilter f;
     int streak = 0;
@@ -224,11 +251,17 @@ void testTemporalFilter() {
     assert(!f.observe("front", 1800, false, "", &streak) && streak == 0);
     assert(!f.observe("front", 2000, true, "BI1888E", &streak) && streak == 1);
     assert(!f.observe("front", 2300, true, "BI1888E", &streak) && streak == 2);
-    // Window > 1500 ms resets streak to 1
+    // Window > 1500 ms resets streak to 1 under default window
     assert(!f.observe("front", 3600, true, "BI1888E", &streak) && streak == 1);
-    assert(!f.observe("front", 3900, true, "BI1888E", &streak) && streak == 2);
-    assert(f.observe("front", 4200, true, "BI1888E", &streak) && streak == 3);
-    std::printf("  testTemporalFilter: OK (3-frame 1.5s consensus enforced)\n");
+    // Extended slow-CPU adaptive window (e.g. 2800 ms) collects 3 frames ~800ms apart
+    assert(!f.observe("front", 4400, true, "BI1888E", &streak, 2800) && streak == 2);
+    assert(f.observe("front", 5200, true, "BI1888E", &streak, 2800) && streak == 3);
+    // Configurable 2-frame streak
+    f.setRequiredStreak(2);
+    f.reset();
+    assert(!f.observe("rear", 6000, true, "XA12345", &streak) && streak == 1);
+    assert(f.observe("rear", 6500, true, "XA12345", &streak) && streak == 2);
+    std::printf("  testTemporalFilter: OK (3-frame + adaptive window + 2-frame option)\n");
 }
 
 void testNcnnAlprEndToEnd() {
@@ -306,6 +339,8 @@ void testNcnnAlprEndToEnd() {
         assert(fr.detection.w >= 75);
         assert(fr.ocrValid && fr.detection.plate == "AD799KB");
         assert(fr.detection.ocrMinCharConf >= 0.80f);
+        assert(fr.detMs > 0.0 && fr.ocrMs > 0.0);
+        assert(fr.roiW == 640 && fr.roiH == 480);
         confirmed = tFilter.observe("front", 1000 + step * 350, fr.ocrValid, fr.detection.plate);
         if (step < 2) assert(!confirmed);
     }
@@ -321,6 +356,7 @@ int main() {
     testG30IcamSei();
     testDiagCaptureAndPng();
     testPreviewPgm();
+    testPolishPlateValidator();
     testTemporalFilter();
     testNcnnAlprEndToEnd();
     std::printf("All plate-guard-daemon C++ unit tests passed.\n");

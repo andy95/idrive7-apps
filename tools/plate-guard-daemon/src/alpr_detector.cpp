@@ -18,6 +18,22 @@ uint64_t steadyNowMs() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+inline bool isLetter(char c) {
+    return c >= 'A' && c <= 'Z';
+}
+
+inline bool isDigit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+int countDigitsInRange(const std::string &s, size_t start, size_t end) {
+    int d = 0;
+    for (size_t i = start; i < end && i < s.size(); i++) {
+        if (isDigit(s[i])) d++;
+    }
+    return d;
+}
+
 float boxIou(const PlateBox &a, const PlateBox &b) {
     uint32_t ix0 = std::max(a.x, b.x);
     uint32_t iy0 = std::max(a.y, b.y);
@@ -50,17 +66,20 @@ std::vector<PlateBox> applyNms(std::vector<PlateBox> boxes, float iouThresh) {
 } // namespace
 
 bool isValidPolishPlateStrict(const std::string &plate) {
-    if (plate.size() < 5 || plate.size() > 8) return false;
-    if (plate[0] < 'A' || plate[0] > 'Z') return false;
+    const size_t n = plate.size();
+    if (n < 5 || n > 8) return false;
+    if (!isLetter(plate[0])) return false;
 
     int digits = 0;
     int letters = 0;
     int run = 1;
     int maxRun = 1;
-    for (size_t i = 0; i < plate.size(); i++) {
+    for (size_t i = 0; i < n; i++) {
         char c = plate[i];
-        if (c >= '0' && c <= '9') digits++;
-        else if (c >= 'A' && c <= 'Z') letters++;
+        // Polish license plates use A-Z (excluding Q) and 0-9; allow all non-Q letters including A, X, I, J, M, V, Y, H, U.
+        if (c == 'Q') return false;
+        if (isDigit(c)) digits++;
+        else if (isLetter(c)) letters++;
         else return false;
 
         if (i > 0 && c == plate[i - 1]) {
@@ -70,9 +89,43 @@ bool isValidPolishPlateStrict(const std::string &plate) {
             run = 1;
         }
     }
-    if (letters < 2 || digits < 1) return false;
-    if (maxRun >= 5) return false;
-    return true;
+    if (maxRun >= 5 || letters < 1 || digits < 1) return false;
+
+    if (n == 8) {
+        // 8-char PL plates: 3-letter county code [A-Z]{3} + 5-char series starting with digit & >= 2 digits (e.g. WPR12345, WWL1234A, WPI1A234)
+        if (!isLetter(plate[0]) || !isLetter(plate[1]) || !isLetter(plate[2])) return false;
+        if (!isDigit(plate[3])) return false;
+        return countDigitsInRange(plate, 3, 8) >= 2;
+    }
+
+    if (n == 7) {
+        // 1) Diplomatic W + 6 digits (e.g. W012345)
+        if (plate[0] == 'W' && countDigitsInRange(plate, 1, 7) == 6) return true;
+        // 2) Standard 2-letter [A-Z]{2} + 5 chars (min 2 digits in series; covers WA3911L, AA12345, XA12345, AD799KB)
+        //    or 3-letter [A-Z]{3} + 4 chars (min 2 digits in series; covers WPR5190, HPL1234, UAB1234)
+        if (isLetter(plate[0]) && isLetter(plate[1])) {
+            if (isLetter(plate[2])) {
+                return countDigitsInRange(plate, 3, 7) >= 2;
+            }
+            return countDigitsInRange(plate, 2, 7) >= 2;
+        }
+        // 3) Personalized 7-char: [A-Z][0-9][A-Z]{2,5}[0-9]{0,2} (voivodeship letter + digit + word)
+        if (isLetter(plate[0]) && isDigit(plate[1]) && isLetter(plate[2]) && isLetter(plate[3])) {
+            return letters >= 3;
+        }
+        return false;
+    }
+
+    // 5..6 chars: short standard / temporary / personalized / vintage plates (e.g. KRW301, WA123A, W1CAR)
+    if (isLetter(plate[0]) && isLetter(plate[1])) {
+        size_t bodyStart = isLetter(plate[2]) ? 3 : 2;
+        return countDigitsInRange(plate, bodyStart, n) >= 2;
+    }
+    // Short personalized [A-Z][0-9][A-Z]{2,4}
+    if (isLetter(plate[0]) && isDigit(plate[1]) && isLetter(plate[2])) {
+        return letters >= 3;
+    }
+    return false;
 }
 
 AlprEngine::AlprEngine()
@@ -208,6 +261,8 @@ AlprFrameResult AlprEngine::processFrame(uint32_t srcW,
                                          uint32_t uvPitch,
                                          const std::string &camTag) {
     AlprFrameResult res;
+    res.srcW = srcW;
+    res.srcH = srcH;
     if (!ready_ || !yPlane || srcW < 64 || srcH < 64 || yPitch < srcW) {
         return res;
     }
@@ -234,7 +289,12 @@ AlprFrameResult AlprEngine::processFrame(uint32_t srcW,
             else roiX = (srcW - roiW) / 2;
         }
     }
+    res.roiX = roiX;
+    res.roiY = roiY;
+    res.roiW = roiW;
+    res.roiH = roiH;
 
+    auto tDet0 = std::chrono::steady_clock::now();
     std::vector<uint8_t> roiRgb;
     extractNv12RoiRgb(srcW, srcH, yPlane, yPitch, uvPlane, uvPitch, roiX, roiY, roiW, roiH, roiRgb);
     if (roiRgb.empty()) return res;
@@ -257,9 +317,14 @@ AlprFrameResult AlprEngine::processFrame(uint32_t srcW,
     pad.substract_mean_normalize(nullptr, norm);
 
     ncnn::Extractor ex = yoloNet_->create_extractor();
-    if (ex.input("in0", pad) != 0) return res;
+    if (ex.input("in0", pad) != 0) {
+        res.detMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tDet0).count();
+        return res;
+    }
     ncnn::Mat pred;
-    if (ex.extract("out0", pred) != 0 || pred.h < 5 || pred.w <= 0) return res;
+    int extOk = ex.extract("out0", pred);
+    res.detMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tDet0).count();
+    if (extOk != 0 || pred.h < 5 || pred.w <= 0) return res;
 
     const float minWidthPx = (srcW >= 1000) ? kMinWidth1280 : (kMinWidth1280 * static_cast<float>(srcW) / 1280.0f);
     std::vector<PlateBox> validBoxes;
@@ -309,7 +374,6 @@ AlprFrameResult AlprEngine::processFrame(uint32_t srcW,
 
     std::vector<PlateBox> nmsBoxes = applyNms(std::move(validBoxes), 0.45f);
     res.detPassed = true;
-    // Update tracking pin & fallback box from top detector hit
     pinX = nmsBoxes[0].x + nmsBoxes[0].w / 2;
     pinAt = nowMs;
     res.detection.x = nmsBoxes[0].x;
@@ -319,6 +383,7 @@ AlprFrameResult AlprEngine::processFrame(uint32_t srcW,
     res.detection.detScore = nmsBoxes[0].score;
 
     // Stage B: run CCT-XS ReLU v1 on up to top 2 NMS-verified physical plates
+    auto tOcr0 = std::chrono::steady_clock::now();
     const size_t maxEval = std::min<size_t>(2, nmsBoxes.size());
     float bestAvg = -1.0f;
     for (size_t bi = 0; bi < maxEval; bi++) {
@@ -359,8 +424,13 @@ AlprFrameResult AlprEngine::processFrame(uint32_t srcW,
             res.detection.ocrAvgConf = avgC;
         }
     }
+    res.ocrMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tOcr0).count();
 
     return res;
+}
+
+void TemporalPlateFilter::setRequiredStreak(int n) {
+    requiredStreak_ = (n == 2) ? 2 : 3;
 }
 
 void TemporalPlateFilter::reset() {
@@ -374,14 +444,16 @@ bool TemporalPlateFilter::observe(const std::string &cam,
                                   int64_t nowMs,
                                   bool ocrValid,
                                   const std::string &plate,
-                                  int *outStreak) {
+                                  int *outStreak,
+                                  int64_t windowMs) {
     if (!ocrValid || plate.empty()) {
         reset();
         if (outStreak) *outStreak = 0;
         return false;
     }
 
-    if (cam == streakCam_ && plate == streakPlate_ && (nowMs - streakStartMs_) <= kWindowMs) {
+    const int64_t effWindowMs = std::max<int64_t>(kMinWindowMs, windowMs);
+    if (cam == streakCam_ && plate == streakPlate_ && (nowMs - streakStartMs_) <= effWindowMs) {
         streakCount_++;
     } else {
         streakCam_ = cam;
@@ -390,7 +462,7 @@ bool TemporalPlateFilter::observe(const std::string &cam,
         streakCount_ = 1;
     }
     if (outStreak) *outStreak = streakCount_;
-    return streakCount_ >= kRequiredStreak && (nowMs - streakStartMs_) <= kWindowMs;
+    return streakCount_ >= requiredStreak_ && (nowMs - streakStartMs_) <= effWindowMs;
 }
 
 } // namespace pg

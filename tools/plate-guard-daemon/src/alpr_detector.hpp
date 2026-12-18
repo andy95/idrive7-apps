@@ -35,9 +35,17 @@ struct AlprFrameResult {
     PlateDetection detection;
     uint32_t detRejected = 0;
     uint32_t ocrRejected = 0;
+    double detMs = 0.0;
+    double ocrMs = 0.0;
+    uint32_t srcW = 0;
+    uint32_t srcH = 0;
+    uint32_t roiX = 0;
+    uint32_t roiY = 0;
+    uint32_t roiW = 0;
+    uint32_t roiH = 0;
 };
 
-// Validates Polish / EU plate text after OCR decoding (rejects pad artifacts and gibberish).
+// Validates Polish / EU plate text after OCR decoding (no Q; valid 5..8 char PL/EU structures).
 bool isValidPolishPlateStrict(const std::string &plate);
 
 // 2-stage NCNN neural ALPR pipeline:
@@ -99,18 +107,21 @@ private:
                          float *outAvgConf);
 };
 
-// Enforces 3 consecutive identical OCR readings within a 1500 ms window before confirming.
+// Enforces N consecutive identical OCR readings within an adaptive time window (>= 1500 ms).
 class TemporalPlateFilter {
 public:
-    static constexpr int kRequiredStreak = 3;
-    static constexpr int64_t kWindowMs = 1500;
+    static constexpr int kDefaultRequiredStreak = 3;
+    static constexpr int64_t kMinWindowMs = 1500;
 
+    void setRequiredStreak(int n);
+    int requiredStreak() const { return requiredStreak_; }
     void reset();
     bool observe(const std::string &cam,
                  int64_t nowMs,
                  bool ocrValid,
                  const std::string &plate,
-                 int *outStreak = nullptr);
+                 int *outStreak = nullptr,
+                 int64_t windowMs = kMinWindowMs);
 
     const std::string &streakPlate() const { return streakPlate_; }
     int streakCount() const { return streakCount_; }
@@ -120,6 +131,7 @@ private:
     std::string streakCam_;
     int streakCount_ = 0;
     int64_t streakStartMs_ = 0;
+    int requiredStreak_ = kDefaultRequiredStreak;
 };
 
 } // namespace pg

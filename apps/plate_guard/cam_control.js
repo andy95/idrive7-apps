@@ -123,9 +123,15 @@ function CameraController(opts) {
     this.cycleCam = this.mode === 'rear_only' ? 'rear' : 'front';
     this.activeCam = this.mode === 'rear_only' ? 'rear' : (this.mode === 'all_cams' ? 'all' : 'front');
     this.lastSwitchAt = 0;
+    this.dwellStartAt = 0;
     this.switchPending = false;
     this.cycleCount = 0;
 }
+
+CameraController.prototype.setCycleIntervalMs = function (ms) {
+    var clamped = Math.max(2100, Math.min(6000, Math.round(Number(ms) || 2100)));
+    this.cycleIntervalMs = clamped;
+};
 
 CameraController.prototype.wantPerspective = function () {
     if (this.mode === 'front_only') return VIEWS.front_only;
@@ -150,6 +156,7 @@ CameraController.prototype.setMode = function (mode) {
     this.cycleCam = mode === 'rear_only' ? 'rear' : 'front';
     this.activeCam = this.wantCamera();
     this.lastSwitchAt = 0;
+    this.dwellStartAt = 0;
     this.switchPending = true;
     this._notify();
     if (this.enabled && !this.stopped) this.tick();
@@ -334,6 +341,9 @@ CameraController.prototype._readState = function () {
         readOne(self.px.xv, 'CurrentState'),
         readOne(self.px.icam, 'currentState')
     ]).then(function (res) {
+        if (isFactoryView(res[0])) return res[0];
+        if (isFactoryView(res[1])) return res[1];
+        if (!self.useXv && res[1]) return res[1];
         return res[0] || res[1] || null;
     });
 };
@@ -426,11 +436,12 @@ CameraController.prototype.tick = function () {
     self.busy = true;
     var nowMs = self.now();
     if (!self.useXv && self.mode === 'front_rear' && self.stateText === 'ACTIVE' &&
-        self.lastSwitchAt > 0 && (nowMs - self.lastSwitchAt >= self.cycleIntervalMs)) {
+        self.dwellStartAt > 0 && (nowMs - self.dwellStartAt >= self.cycleIntervalMs)) {
         self.cycleCam = self.cycleCam === 'front' ? 'rear' : 'front';
         self.activeCam = self.cycleCam;
         self.cycleCount++;
         self.lastSwitchAt = nowMs;
+        self.dwellStartAt = 0;
         self.switchPending = true;
     }
     var want = self.wantPerspective();
@@ -478,11 +489,16 @@ CameraController.prototype.tick = function () {
                 self.stateText = 'ACTIVE';
                 self.icamTries = 0;
                 if (self.switchPending) {
+                    self.dwellStartAt = 0;
                     self._schedule(Math.max(120, self.settleMs - sinceSwitch + 20));
-                } else if (!self.useXv && self.mode === 'front_rear') {
-                    self._schedule(Math.max(250, self.cycleIntervalMs - sinceSwitch));
                 } else {
-                    self._schedule(5000);
+                    if (self.dwellStartAt === 0) self.dwellStartAt = checkNow;
+                    var settledElapsed = checkNow - self.dwellStartAt;
+                    if (!self.useXv && self.mode === 'front_rear') {
+                        self._schedule(Math.max(200, self.cycleIntervalMs - settledElapsed));
+                    } else {
+                        self._schedule(5000);
+                    }
                 }
                 return null;
             }
@@ -497,6 +513,7 @@ CameraController.prototype.tick = function () {
                     self.stateText = 'REQUESTING_ICAM';
                     self.switchPending = true;
                     self.lastSwitchAt = self.now();
+                    self.dwellStartAt = 0;
                     self._notify();
                     return self._requestIcamView(want).then(function () {
                         self._schedule(self.mode === 'front_rear' ? Math.max(250, self.settleMs) : 1500);
@@ -519,6 +536,7 @@ CameraController.prototype.tick = function () {
                 self.stateText = 'REQUESTING_XVIEW3D';
                 self.switchPending = true;
                 self.lastSwitchAt = self.now();
+                self.dwellStartAt = 0;
                 self._notify();
                 return self._xvRequest({ application: xvApp, mode: 'MODE_MOSAIK', perspective: xvPersp }).then(function () {
                     self._schedule(3000);

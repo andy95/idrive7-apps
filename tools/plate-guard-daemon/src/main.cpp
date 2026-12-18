@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -101,7 +102,7 @@ struct RuntimeStats {
     uint64_t decodeErrors = 0;
     std::string lastError;
     std::string cameraMode = "front_rear";
-    std::string requestedCam = "front";
+    std::string requestedCam;
     std::string lastPreviewCam;
     bool switchPending = false;
     int speedKmh = 0;
@@ -137,11 +138,21 @@ struct RuntimeStats {
     double lastOcrConf = 0.0;
     std::chrono::steady_clock::time_point lastConfirmedOcrAt{};
     bool alprReady = false;
+    std::string alprError;
     uint64_t ocrRuns = 0;
     uint64_t detHits = 0;
     uint64_t ocrHits = 0;
     uint64_t detRejected = 0;
     uint64_t ocrRejected = 0;
+    double lastDetMs = 0.0;
+    double avgDetMs = 0.0;
+    double lastOcrMs = 0.0;
+    uint32_t alprSrcW = 0;
+    uint32_t alprSrcH = 0;
+    uint32_t alprRoiW = 0;
+    uint32_t alprRoiH = 0;
+    int64_t confirmWindowMs = pg::TemporalPlateFilter::kMinWindowMs;
+    int confirmStreakReq = pg::TemporalPlateFilter::kDefaultRequiredStreak;
     std::string modelsDir;
 };
 
@@ -158,8 +169,11 @@ std::string deriveDefaultModelsDir(const char *argv0) {
 
 bool dirHasModels(const std::string &dir) {
     if (dir.empty()) return false;
-    std::string p = dir + (dir.back() == '/' ? "" : "/") + "yolo_v9_t_384.ncnn.param";
-    return access(p.c_str(), R_OK) == 0;
+    const std::string sep = (dir.back() == '/') ? "" : "/";
+    return access((dir + sep + "yolo_v9_t_384.ncnn.param").c_str(), R_OK) == 0 &&
+           access((dir + sep + "yolo_v9_t_384.ncnn.bin").c_str(), R_OK) == 0 &&
+           access((dir + sep + "cct_xs_relu_v1.ncnn.param").c_str(), R_OK) == 0 &&
+           access((dir + sep + "cct_xs_relu_v1.ncnn.bin").c_str(), R_OK) == 0;
 }
 
 std::string resolveModelsDir(const std::string &explicitDir, const char *argv0) {
@@ -168,6 +182,9 @@ std::string resolveModelsDir(const std::string &explicitDir, const char *argv0) 
     if (dirHasModels(exeRel)) return exeRel;
     if (dirHasModels("/var/opt/plate-guard-daemon/current/models")) {
         return "/var/opt/plate-guard-daemon/current/models";
+    }
+    if (dirHasModels("/var/opt/plate-guard-daemon/current")) {
+        return "/var/opt/plate-guard-daemon/current";
     }
     if (dirHasModels("prebuilt/models")) return "prebuilt/models";
     return explicitDir.empty() ? "/var/opt/plate-guard-daemon/current/models" : explicitDir;
@@ -186,7 +203,7 @@ std::string resolveFrameCam(const RuntimeStats &st) {
     // On G30 in front_rear mode we toggle ICAM 1 <-> 2; SEI persp may report 1/2/6 or fixed 50.
     if (st.lastPersp == 1) return "front";
     if (st.lastPersp == 2 || st.lastPersp == 6) return "rear";
-    return st.requestedCam == "rear" ? "rear" : "front";
+    return st.requestedCam; // "" until UI activeCam sets front/rear cleanly
 }
 
 std::string buildOcrJson(const pg::PlateDetection &det, const std::string &cam, int speedKmh) {
@@ -244,11 +261,22 @@ std::string buildStatusJson(const RuntimeStats &st,
         << ",\"rearPreviewPath\":\"" << jsonEscape(st.rearPreviewPath) << "\""
         << ",\"previewSplitRatio\":" << st.previewSplitRatio
         << ",\"alprReady\":" << (st.alprReady ? "true" : "false")
+        << ",\"alprError\":\"" << jsonEscape(st.alprError) << "\""
+        << ",\"modelsDir\":\"" << jsonEscape(st.modelsDir) << "\""
         << ",\"ocrRuns\":" << st.ocrRuns
         << ",\"detHits\":" << st.detHits
         << ",\"ocrHits\":" << st.ocrHits
         << ",\"detRejected\":" << st.detRejected
         << ",\"ocrRejected\":" << st.ocrRejected
+        << ",\"lastDetMs\":" << st.lastDetMs
+        << ",\"avgDetMs\":" << st.avgDetMs
+        << ",\"lastOcrMs\":" << st.lastOcrMs
+        << ",\"alprSrcW\":" << st.alprSrcW
+        << ",\"alprSrcH\":" << st.alprSrcH
+        << ",\"alprRoiW\":" << st.alprRoiW
+        << ",\"alprRoiH\":" << st.alprRoiH
+        << ",\"confirmWindowMs\":" << st.confirmWindowMs
+        << ",\"confirmStreakReq\":" << st.confirmStreakReq
         << ",\"lastOcrPlate\":\"" << jsonEscape(st.lastOcrPlate) << "\""
         << ",\"lastOcrCam\":\"" << jsonEscape(st.lastOcrCam) << "\""
         << ",\"lastOcrConf\":" << st.lastOcrConf
@@ -368,10 +396,11 @@ int main(int argc, char **argv) {
     std::string alprErr;
     stats.modelsDir = resolvedModelsDir;
     stats.alprReady = alpr.loadModels(resolvedModelsDir, &alprErr);
+    stats.alprError = alprErr;
     std::fprintf(stderr, "[pg-daemon] ncnn alpr dir=%s ready=%d err=%s\n",
                  resolvedModelsDir.c_str(), stats.alprReady ? 1 : 0, alprErr.c_str());
-    if (!stats.alprReady && stats.lastError.empty()) {
-        stats.lastError = alprErr;
+    if (!stats.alprReady && !alprErr.empty()) {
+        stats.lastError = stats.lastError.empty() ? alprErr : (stats.lastError + "; " + alprErr);
     }
 
     pg::RtpH264Depacketizer rtp;
@@ -410,6 +439,10 @@ int main(int argc, char **argv) {
                     switchSettleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
                 }
                 stats.switchPending = pend;
+            } else if (op == "ocrConfig") {
+                int req = extractJsonInt(cmd, "requiredStreak", stats.confirmStreakReq);
+                temporalFilter.setRequiredStreak(req);
+                stats.confirmStreakReq = temporalFilter.requiredStreak();
             } else if (op == "speed") {
                 stats.speedKmh = std::max(0, extractJsonInt(cmd, "kmh", stats.speedKmh));
             } else if (op == "preview") {
@@ -476,8 +509,9 @@ int main(int argc, char **argv) {
                         auto fNow = std::chrono::steady_clock::now();
                         stats.decodedFrames++;
                         const std::string frameCam = resolveFrameCam(stats);
-                        if (frameCam == "front") stats.frontFrames++;
-                        else if (frameCam == "rear") stats.rearFrames++;
+                        const bool settled = !stats.switchPending && fNow >= switchSettleUntil;
+                        if (settled && frameCam == "front") stats.frontFrames++;
+                        else if (settled && frameCam == "rear") stats.rearFrames++;
                         else stats.otherCamFrames++;
 
                         stats.decW = df.width;
@@ -490,17 +524,32 @@ int main(int argc, char **argv) {
                                 stats.fps, stats.lastApp, stats.lastPersp, stats.lastSeiHex);
                         }
 
-                        // 2-stage NCNN ALPR/OCR (YOLOv9-t >= 0.70 -> CCT-XS ReLU >= 0.80/char -> 3x consecutive / 1.5s)
-                        const uint32_t alprInterval = pg::alprIntervalMsForSpeed(stats.speedKmh);
+                        // Adaptive cadence & temporal window for both fast desktop & slower Intel Atom
+                        const uint32_t baseInterval = pg::alprIntervalMsForSpeed(stats.speedKmh);
+                        const uint32_t effectiveCycleMs = (stats.avgDetMs > 0.0)
+                            ? std::max(baseInterval, static_cast<uint32_t>(std::lround(stats.avgDetMs * 1.45)))
+                            : baseInterval;
+                        const int64_t adaptiveWinMs = std::max<int64_t>(
+                            pg::TemporalPlateFilter::kMinWindowMs,
+                            static_cast<int64_t>(std::lround(4.2 * static_cast<double>(effectiveCycleMs))));
+                        stats.confirmWindowMs = adaptiveWinMs;
+
                         auto alprElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(fNow - lastAlprRun).count();
-                        bool settled = !stats.switchPending && fNow >= switchSettleUntil;
-                        if (stats.alprReady && settled && alprElapsedMs >= static_cast<long>(alprInterval)) {
+                        if (stats.alprReady && settled && !frameCam.empty() &&
+                            alprElapsedMs >= static_cast<long>(effectiveCycleMs)) {
                             lastAlprRun = fNow;
                             stats.ocrRuns++;
                             const int64_t fNowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 fNow.time_since_epoch()).count();
                             pg::AlprFrameResult res = alpr.processFrame(
                                 df.width, df.height, df.yPlane, df.yPitch, df.uvPlane, df.uvPitch, frameCam);
+                            stats.lastDetMs = res.detMs;
+                            stats.avgDetMs = (stats.avgDetMs <= 0.0) ? res.detMs : (0.75 * stats.avgDetMs + 0.25 * res.detMs);
+                            stats.lastOcrMs = res.ocrMs;
+                            stats.alprSrcW = res.srcW;
+                            stats.alprSrcH = res.srcH;
+                            stats.alprRoiW = res.roiW;
+                            stats.alprRoiH = res.roiH;
                             stats.detRejected += res.detRejected;
                             stats.ocrRejected += res.ocrRejected;
                             if (res.detPassed) {
@@ -514,9 +563,9 @@ int main(int argc, char **argv) {
                                 camOcr.h = res.detection.h;
                                 camOcr.at = fNow;
                             }
-                            bool confirmed3x = temporalFilter.observe(
-                                frameCam, fNowMs, res.ocrValid, res.detection.plate, nullptr);
-                            if (confirmed3x && res.ocrValid) {
+                            bool confirmedStreak = temporalFilter.observe(
+                                frameCam, fNowMs, res.ocrValid, res.detection.plate, nullptr, adaptiveWinMs);
+                            if (confirmedStreak && res.ocrValid) {
                                 stats.ocrHits++;
                                 stats.lastOcrPlate = res.detection.plate;
                                 stats.lastOcrCam = frameCam;
@@ -543,7 +592,7 @@ int main(int argc, char **argv) {
                         }
 
                         auto pMs = std::chrono::duration_cast<std::chrono::milliseconds>(fNow - lastPreviewExport).count();
-                        bool camFirstFrame = settled && (frameCam != stats.lastPreviewCam);
+                        bool camFirstFrame = settled && !frameCam.empty() && (frameCam != stats.lastPreviewCam);
                         if (stats.previewSeq == 0 || stats.snapshotPending ||
                             (stats.previewEnabled && (camFirstFrame || pMs >= static_cast<long>(stats.previewIntervalMs)))) {
                             uint64_t nextSeq = stats.previewSeq + 1;

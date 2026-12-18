@@ -79,6 +79,12 @@ ctrl.start().then(function () {
     assert.strictEqual(ctrl.status().state, 'REQUESTING_ICAM');
     assert.strictEqual(calls[calls.length - 1][1], 2); // Cycled to rear (p2)
 
+    // Test adaptive cycleIntervalMs clamping
+    ctrl.setCycleIntervalMs(3200);
+    assert.strictEqual(ctrl.cycleIntervalMs, 3200);
+    ctrl.setCycleIntervalMs(100);
+    assert.strictEqual(ctrl.cycleIntervalMs, 2100);
+
     // Parking view appears -> must yield & detach immediately!
     ecuState = { application: 'TOPREARVIEW', mode: 'BIRDSEYE_VIEW', perspective: 1 };
     return ctrl.tick();

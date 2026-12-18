@@ -139,11 +139,22 @@ function createService(bg) {
         frontPreviewErr: '',
         rearPreviewErr: '',
         alprReady: false,
+        alprError: '',
+        modelsDir: '',
         ocrRuns: 0,
         detHits: 0,
         ocrHits: 0,
         detRejected: 0,
         ocrRejected: 0,
+        lastDetMs: 0,
+        avgDetMs: 0,
+        lastOcrMs: 0,
+        alprSrcW: 0,
+        alprSrcH: 0,
+        alprRoiW: 0,
+        alprRoiH: 0,
+        confirmWindowMs: 1500,
+        confirmStreakReq: 3,
         lastOcrConf: 0,
         lastOcrBox: null,
         frontOcr: null,
@@ -345,6 +356,7 @@ function createService(bg) {
                 state.daemonConnected = true;
                 state.daemonStatus = 'Polaczono z daemonem AVB/MSDK/ALPR';
                 sendToDaemon({ op: 'mode', cameraMode: settings.get('cameraMode') || 'front_rear' });
+                sendToDaemon({ op: 'ocrConfig', requiredStreak: settings.get('ocrStreak') || 3 });
                 if (state.icamStatus && state.icamStatus.activeCam) {
                     sendToDaemon({ op: 'activeCam', camera: state.icamStatus.activeCam, pending: !!state.icamStatus.switchPending });
                 }
@@ -402,15 +414,34 @@ function createService(bg) {
                             if (msg.previewH != null) state.previewH = Number(msg.previewH) || 0;
                             if (msg.previewSplitRatio != null) state.previewSplitRatio = Number(msg.previewSplitRatio) || 1.0;
                             if (msg.alprReady != null) state.alprReady = !!msg.alprReady;
+                            if (msg.alprError != null) state.alprError = msg.alprError || '';
+                            if (msg.modelsDir) state.modelsDir = msg.modelsDir;
                             if (msg.ocrRuns != null) state.ocrRuns = Number(msg.ocrRuns) || 0;
                             if (msg.detHits != null) state.detHits = Number(msg.detHits) || 0;
                             if (msg.ocrHits != null) state.ocrHits = Number(msg.ocrHits) || 0;
                             if (msg.detRejected != null) state.detRejected = Number(msg.detRejected) || 0;
                             if (msg.ocrRejected != null) state.ocrRejected = Number(msg.ocrRejected) || 0;
+                            if (msg.lastDetMs != null) state.lastDetMs = Number(msg.lastDetMs) || 0;
+                            if (msg.avgDetMs != null) state.avgDetMs = Number(msg.avgDetMs) || 0;
+                            if (msg.lastOcrMs != null) state.lastOcrMs = Number(msg.lastOcrMs) || 0;
+                            if (msg.alprSrcW != null) state.alprSrcW = Number(msg.alprSrcW) || 0;
+                            if (msg.alprSrcH != null) state.alprSrcH = Number(msg.alprSrcH) || 0;
+                            if (msg.alprRoiW != null) state.alprRoiW = Number(msg.alprRoiW) || 0;
+                            if (msg.alprRoiH != null) state.alprRoiH = Number(msg.alprRoiH) || 0;
+                            if (msg.confirmWindowMs != null) state.confirmWindowMs = Number(msg.confirmWindowMs) || 1500;
+                            if (msg.confirmStreakReq != null) state.confirmStreakReq = Number(msg.confirmStreakReq) || 3;
                             if (msg.lastOcrPlate != null) state.lastScannedPlate = msg.lastOcrPlate || '--';
                             if (msg.lastOcrCam != null) state.lastScannedCam = msg.lastOcrCam || '-';
                             if (msg.lastOcrConf != null) state.lastOcrConf = Number(msg.lastOcrConf) || 0;
                             state.lastError = msg.lastError || '';
+                            if (state.avgDetMs > 0) {
+                                const estCycle = Math.max(350, Math.round(state.avgDetMs * 1.45));
+                                const req = Math.max(2, state.confirmStreakReq || 3);
+                                const targetDwell = Math.max(2100, Math.min(5800, Math.round(estCycle * (req + 0.8))));
+                                if (Math.abs(targetDwell - camCtrl.cycleIntervalMs) >= 250) {
+                                    camCtrl.setCycleIntervalMs(targetDwell);
+                                }
+                            }
                         } else if (msg.type === 'ocr' && msg.plate) {
                             const camTag = msg.camera || state.activeCam || 'front';
                             const ocrRec = {
@@ -472,6 +503,9 @@ function createService(bg) {
     loadHistory();
     settings.onChange((k, val) => {
         if (k === 'confirmFrames' || k === 'cooldownSec') syncTrackerSettings();
+        if (k === 'ocrStreak') {
+            sendToDaemon({ op: 'ocrConfig', requiredStreak: val || 3 });
+        }
         if (k === 'cameraMode') {
             camCtrl.setMode(val || 'front_rear');
             sendToDaemon({ op: 'mode', cameraMode: val || 'front_rear' });
@@ -907,14 +941,20 @@ mgu.run({
                     const plateDisplay = hasPlate
                         ? (st.lastScannedPlate + ' [' + String(st.lastScannedCam || '-').toUpperCase() + ']' + confPct)
                         : ('-- (odrzucono: ' + rejTotal + ')');
-                    cv.text('SILNIK ALPR/OCR (NCNN YOLOv9-t >=0.70 + CCT-XS >=0.80, 3x/1.5s)', 54, scanY + 30, 15, t.dim, { font: 'bold' });
+                    const roiStr = st.alprRoiW > 0
+                        ? ((st.alprRoiW < st.alprSrcW ? 'crop ' : 'pelny ') + st.alprRoiW + 'x' + st.alprRoiH + (st.alprSrcW ? ('/' + st.alprSrcW) : ''))
+                        : '640x480';
+                    const timingStr = 'det ' + (st.avgDetMs > 0 ? st.avgDetMs.toFixed(0) : st.lastDetMs.toFixed(0)) + 'ms | ocr ' + st.lastOcrMs.toFixed(0) + 'ms | ' + roiStr;
+                    cv.text('ALPR NCNN (YOLOv9-t >=0.70 + CCT-XS >=0.80, ' + (st.confirmStreakReq || 3) + 'x/' + ((st.confirmWindowMs || 1500) / 1000).toFixed(1) + 's)', 54, scanY + 28, 15, t.dim, { font: 'bold' });
                     cv.text('Ostatni OCR: ' + plateDisplay,
-                        54, scanY + 66, 23, hasPlate ? GO : M_CYAN, { font: 'bold' });
-                    cv.text('NCNN: ' + (st.alprReady ? 'OK' : 'BRAK') + ' | Det: ' + st.detHits + ' (odrz ' + st.detRejected + ') | OCR: ' + st.ocrHits + ' (odrz ' + st.ocrRejected + ') | Audio: ' + (st.lastAudioStatus || 'ok'),
-                        54, scanY + 98, 15, st.alprReady ? t.text : WARN);
-                    cv.text(st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Zrzuty PNG: ' + st.capturedCount + ' w ' + st.captureDir),
-                        54, scanY + 126, 15, st.capturing ? CRIT : t.dim);
-                    cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 153, 15, st.lastError ? WARN : t.dim);
+                        54, scanY + 62, 23, hasPlate ? GO : M_CYAN, { font: 'bold' });
+                    cv.text('NCNN: ' + (st.alprReady ? 'OK' : 'BRAK') + ' | ' + timingStr + ' | Audio: ' + (st.lastAudioStatus || 'ok'),
+                        54, scanY + 93, 14, st.alprReady ? t.text : CRIT);
+                    const errOrCapture = !st.alprReady && st.alprError
+                        ? ('Blad modeli: ' + st.alprError)
+                        : (st.capturing ? 'ZAPISUJE KLATKI PNG...' : ('Det:' + st.detHits + ' Odrz:' + st.detRejected + '/' + st.ocrRejected + ' | PNG:' + st.capturedCount));
+                    cv.text(errOrCapture.slice(0, 74), 54, scanY + 123, 14, (!st.alprReady && st.alprError) ? CRIT : (st.capturing ? CRIT : t.dim));
+                    cv.text('SEI hex: ' + (st.lastSeiHex ? st.lastSeiHex.slice(0, 48) : (st.lastError || '--')), 54, scanY + 151, 15, st.lastError ? WARN : t.dim);
                 }
 
                 // Right panel: active alert or ready card
@@ -944,7 +984,7 @@ mgu.run({
 
                 cv.text('BEZPIECZENSTWO I REGULY:', rx + 24, topY + 338, 18, t.dim, { font: 'bold' });
                 cv.text('- Ustepowanie PDC/360: AKTYWNE | Limit CPU daemona: 35%', rx + 24, topY + 370, 19, t.text);
-                cv.text('- Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Potw NCNN: 3kl + UI:' + (settings.get('confirmFrames') || 1), rx + 24, topY + 402, 18, t.text);
+                cv.text('- Tryb OCR: ' + ((settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B, 2/Z, 5/S)' : 'Tylko dokladne') + ' | Seria NCNN:' + (settings.get('ocrStreak') || 3) + ' UI:' + (settings.get('confirmFrames') || 1), rx + 24, topY + 402, 18, t.text);
                 cv.text('- Baza: ' + svc.db.count + ' wpisow (' + st.dbSource + ')', rx + 24, topY + 434, 19, t.text);
             }
 
@@ -1193,11 +1233,15 @@ mgu.run({
                 cv.roundRect(rx + 20, topY + 360, rw - 40, 84, 8, withAlpha(verdictCol, 0.14));
                 cv.strokeRoundRect(rx + 20, topY + 360, rw - 40, 84, 8, 1.5, verdictCol);
                 const hasPrevPlate = !!(st.lastScannedPlate && st.lastScannedPlate !== '--');
+                const roiTag = st.alprRoiW > 0
+                    ? ((st.alprRoiW < st.alprSrcW ? 'crop ' : 'pelny ') + st.alprRoiW + 'x' + st.alprRoiH)
+                    : 'crop 640x480';
+                const msTag = 'det:' + (st.avgDetMs > 0 ? st.avgDetMs.toFixed(0) : st.lastDetMs.toFixed(0)) + 'ms ocr:' + st.lastOcrMs.toFixed(0) + 'ms';
                 const prevOcrLine = hasPrevPlate
-                    ? (st.lastScannedPlate + ' [' + String(st.lastScannedCam || '-').toUpperCase() + '] (' + st.ocrHits + '/' + st.detHits + ')')
-                    : ('-- | odrz det:' + (st.detRejected || 0) + ' ocr:' + (st.ocrRejected || 0));
-                cv.text('OCR NCNN: ' + prevOcrLine,
-                    rx + 36, topY + 385, 14, hasPrevPlate ? GO : M_CYAN, { font: 'bold' });
+                    ? (st.lastScannedPlate + ' [' + String(st.lastScannedCam || '-').toUpperCase() + '] ' + msTag)
+                    : ('-- | ' + msTag + ' | ' + roiTag);
+                cv.text('NCNN(' + (st.alprReady ? 'OK' : 'BRAK') + '): ' + prevOcrLine.slice(0, 52),
+                    rx + 36, topY + 385, 14, !st.alprReady ? CRIT : (hasPrevPlate ? GO : M_CYAN), { font: 'bold' });
                 cv.text(verdict, rx + 36, topY + 412, 18, verdictCol, { font: 'bold' });
                 cv.text(verdictSub.slice(0, 56), rx + 36, topY + 436, 14, t.text);
             }
@@ -1254,7 +1298,7 @@ mgu.run({
                 const items = [
                     ['Tryb kamer', camTxt],
                     ['Dopasowanie OCR', (settings.get('matchMode') || 'fuzzy') === 'fuzzy' ? 'Fuzzy (0/O, 1/I, 8/B)' : 'Tylko dokladne'],
-                    ['Potwierdzenie', '3x NCNN + ' + (settings.get('confirmFrames') || 1) + 'x UI'],
+                    ['Potwierdzenie', (settings.get('ocrStreak') || 3) + 'x NCNN + ' + (settings.get('confirmFrames') || 1) + 'x UI'],
                     ['Cooldown alertu', (settings.get('cooldownSec') || 90) + ' s'],
                     ['Alert dzwiekowy', settings.get('soundAlert') !== false ? 'WLACZONY' : 'WYLACZONY'],
                     ['Nakladka overlay', settings.get('overlayAlert') !== false ? 'WLACZONA' : 'WYLACZONA']
